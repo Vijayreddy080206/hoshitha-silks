@@ -33,6 +33,7 @@ describe.skipIf(!PG_URL)("real PostgreSQL 17 multi-connection concurrency", () =
   let adminPool: Pool;
   let testPool: Pool;
   let db: DB;
+  let closing = false;
   const dbName = `hb_conc_${Date.now()}`;
   let seq = 0;
 
@@ -69,20 +70,51 @@ describe.skipIf(!PG_URL)("real PostgreSQL 17 multi-connection concurrency", () =
 
   beforeAll(async () => {
     adminPool = new Pool({ connectionString: PG_URL, max: 2 });
+    adminPool.on("error", (err: Error) => {
+      if (!closing || (err as { code?: string }).code !== "57P01") {
+        console.error("[PG17] unexpected adminPool error:", err);
+      }
+    });
     await adminPool.query(`CREATE DATABASE "${dbName}"`);
     const u = new URL(PG_URL!);
     u.pathname = `/${dbName}`;
     // 25 independent connections so 20-way races truly execute in parallel inside PG 17
     testPool = new Pool({ connectionString: u.toString(), max: 25 });
+    testPool.on("error", (err: Error) => {
+      if (!closing || (err as { code?: string }).code !== "57P01") {
+        console.error("[PG17] unexpected testPool error:", err);
+      }
+    });
+    testPool.on("connect", (client) => {
+      client.on("error", (err: Error) => {
+        if (!closing || (err as { code?: string }).code !== "57P01") {
+          console.error("[PG17] unexpected client error:", err);
+        }
+      });
+    });
     db = drizzle(testPool, { schema }) as unknown as DB;
     await migrate(db as never, { migrationsFolder: "src/database/migrations" });
     await seedCatalogue(db);
   });
 
   afterAll(async () => {
+    closing = true;
     await testPool?.end().catch(() => {});
-    await adminPool?.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
-    await adminPool?.end().catch(() => {});
+    if (adminPool) {
+      // Wait for closed pool backends to finish disconnecting before dropping the database
+      // so PostgreSQL does not emit 57P01 on sockets that are still sending Terminate.
+      for (let i = 0; i < 20; i++) {
+        const { rows } = await adminPool
+          .query(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1`, [dbName])
+          .catch(() => ({ rows: [{ n: 0 }] }));
+        if ((rows[0]?.n ?? 0) === 0) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}"`).catch(async () => {
+        await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
+      });
+      await adminPool.end().catch(() => {});
+    }
   });
 
   beforeEach(async () => {
