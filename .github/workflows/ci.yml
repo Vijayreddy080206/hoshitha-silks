@@ -2,13 +2,21 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "hardening/**"]
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   quality:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: web
@@ -28,6 +36,8 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -35,7 +45,10 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Install dependencies
+      - name: Install postgresql-client (pg_dump / pg_restore / psql)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+
+      - name: Install dependencies (strict lockfile)
         run: npm ci
 
       - name: Typecheck
@@ -44,16 +57,87 @@ jobs:
       - name: Lint (including architecture layer rules)
         run: npm run lint
 
-      - name: Unit & PGlite integration tests
+      - name: Blocking production dependency security audit
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Informational full dependency audit (notes dev-only drizzle-kit esbuild)
+        run: npm audit --audit-level=high || true
+
+      - name: Unit, security, integration & serialized concurrency tests (PGlite)
         run: npm test
 
-      - name: Verify Postgres migrations apply cleanly
+      - name: Verify real PostgreSQL 17 migrations, upgrade, bigint, constraints & advisory lock
         env:
           DATABASE_URL: postgres://hoshitha:hoshitha_ci_password@localhost:5432/hoshitha_ci
-        run: npm run db:migrate
+        run: npx tsx scripts/verify-postgres.ts
+
+      - name: Verify standalone migration runner idempotency (SKIP_AUTO_MIGRATE safe)
+        env:
+          DATABASE_URL: postgres://hoshitha:hoshitha_ci_password@localhost:5432/hoshitha_ci
+        run: |
+          npm run db:migrate
+          npm run db:migrate
+
+      - name: Real PostgreSQL 17 multi-connection concurrency suite (25-connection pool)
+        env:
+          TEST_PG_URL: postgres://hoshitha:hoshitha_ci_password@localhost:5432/hoshitha_ci
+        run: npx vitest run tests/pg-concurrency.test.ts
+
+      - name: Verify real PostgreSQL pg_dump & pg_restore into isolated database
+        env:
+          PGPASSWORD: hoshitha_ci_password
+          SRC_URL: postgres://hoshitha:hoshitha_ci_password@localhost:5432/hoshitha_ci
+          RESTORE_URL: postgres://hoshitha:hoshitha_ci_password@localhost:5432/hb_restore_ci
+        run: |
+          set -euo pipefail
+          psql "$SRC_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO \"user\" (id, name, email, email_verified, phone_number, phone_number_verified) VALUES ('bk_u1','Backup Buyer','bk@example.com',true,'+919900112233',true) ON CONFLICT DO NOTHING;"
+          psql "$SRC_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO \"order\" (number, user_id, subtotal_paise, extras_paise, shipping_paise, total_paise, contact_phone, ship_to, idempotency_key) VALUES ('HB-BK001','bk_u1',3850000000,0,0,3850000000,'+919900112233','{\"fullName\":\"Backup Buyer\",\"city\":\"Chennai\",\"state\":\"Tamil Nadu\",\"pincode\":\"600004\"}'::jsonb,'bk-idem-1') ON CONFLICT DO NOTHING;"
+          pg_dump "$SRC_URL" -Fc --no-owner --no-acl -f /tmp/hoshitha_ci.dump
+          echo "Archive entry count: $(pg_restore --list /tmp/hoshitha_ci.dump | wc -l)"
+          psql "$SRC_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS hb_restore_ci WITH (FORCE); CREATE DATABASE hb_restore_ci;"
+          pg_restore --no-owner --no-acl --clean --if-exists -d "$RESTORE_URL" /tmp/hoshitha_ci.dump
+          SRC_SUM=$(psql "$SRC_URL" -tAc "SELECT COALESCE(sum(total_paise),0)::text FROM \"order\";")
+          RST_SUM=$(psql "$RESTORE_URL" -tAc "SELECT COALESCE(sum(total_paise),0)::text FROM \"order\";")
+          BAD=$(psql "$RESTORE_URL" -tAc "SELECT count(*)::int FROM \"order\" WHERE total_paise != subtotal_paise + extras_paise + shipping_paise;")
+          PROD_CNT=$(psql "$RESTORE_URL" -tAc "SELECT count(*)::int FROM product;")
+          IDX_CNT=$(psql "$RESTORE_URL" -tAc "SELECT count(*)::int FROM pg_indexes WHERE schemaname='public';")
+          echo "Backup/Restore check -> srcSum=$SRC_SUM restoreSum=$RST_SUM integrityViolations=$BAD products=$PROD_CNT indexes=$IDX_CNT"
+          test "$SRC_SUM" = "$RST_SUM"
+          test "$RST_SUM" = "3850000000"
+          test "$BAD" = "0"
+          test "$PROD_CNT" -ge 16
+          psql "$SRC_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS hb_restore_ci WITH (FORCE);"
+          rm -f /tmp/hoshitha_ci.dump
 
       - name: Production build
         env:
           BETTER_AUTH_SECRET: ci-build-placeholder-secret-at-least-32-chars-long
           BETTER_AUTH_URL: https://example.invalid
+          SKIP_AUTO_MIGRATE: "true"
         run: npm run build
+
+      - name: Run Playwright API & security gate suite against production server
+        env:
+          BETTER_AUTH_SECRET: ci-build-placeholder-secret-at-least-32-chars-long
+          BETTER_AUTH_URL: https://example.invalid
+          DATABASE_URL: postgres://hoshitha:hoshitha_ci_password@localhost:5432/hoshitha_ci
+          SKIP_AUTO_MIGRATE: "true"
+          BASE_URL: http://127.0.0.1:3000
+        run: |
+          npx next start -H 127.0.0.1 -p 3000 > /tmp/next.log 2>&1 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3000/api/health > /dev/null; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "Server failed to become ready; printing logs:"
+            cat /tmp/next.log
+            exit 1
+          fi
+          npx playwright test

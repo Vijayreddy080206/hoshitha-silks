@@ -2,7 +2,7 @@ import "server-only";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { DB } from "@/database";
-import { order, webhookEvent } from "@/database/schema";
+import { auditLog, order, webhookEvent } from "@/database/schema";
 
 /**
  * Razorpay online payment integration boundary (UPI, cards, net banking).
@@ -103,14 +103,23 @@ export async function processRazorpayWebhookEvent(
       params.payload as {
         payload?: {
           payment?: { entity?: { notes?: { orderNumber?: string }; status?: string; amount?: number; currency?: string } };
+          refund?: { entity?: { amount?: number; currency?: string } };
           order?: { entity?: { receipt?: string } };
         };
       }
     ).payload;
     const paymentEntity = entity?.payment?.entity;
+    const refundEntity = entity?.refund?.entity;
     const receiptOrder = entity?.order?.entity?.receipt ?? null;
     const noteOrder = paymentEntity?.notes?.orderNumber ?? null;
     if (receiptOrder && noteOrder && receiptOrder !== noteOrder) {
+      await tx.insert(auditLog).values({
+        actorId: null,
+        action: "payment.reconciliation_mismatch",
+        entity: "order",
+        entityId: receiptOrder,
+        data: { reason: "receipt_note_mismatch", receiptOrder, noteOrder, eventId: params.eventId },
+      });
       return { duplicate: false, updatedOrderNumber: null };
     }
     const orderNumber = receiptOrder ?? noteOrder ?? null;
@@ -120,11 +129,29 @@ export async function processRazorpayWebhookEvent(
     if (params.eventType === "payment.captured") {
       const capturedAmount = paymentEntity?.amount;
       const currency = paymentEntity?.currency ?? "INR";
-      if (typeof capturedAmount !== "number" || currency !== "INR") {
+      if (!Number.isInteger(capturedAmount) || currency !== "INR") {
+        await tx.insert(auditLog).values({
+          actorId: null,
+          action: "payment.reconciliation_mismatch",
+          entity: "order",
+          entityId: orderNumber,
+          data: { reason: "invalid_amount_or_currency", currency, eventId: params.eventId },
+        });
         return { duplicate: false, updatedOrderNumber: null };
       }
       const [o] = await tx.select().from(order).where(eq(order.number, orderNumber)).limit(1).for("update");
-      if (o && o.status !== "cancelled" && o.paymentStatus === "pending" && capturedAmount === o.totalPaise) {
+      if (!o) return { duplicate: false, updatedOrderNumber: null };
+      if (o.status === "cancelled" || o.status === "returned" || capturedAmount !== o.totalPaise) {
+        await tx.insert(auditLog).values({
+          actorId: null,
+          action: "payment.reconciliation_warning",
+          entity: "order",
+          entityId: o.number,
+          data: { status: o.status, expectedPaise: o.totalPaise, capturedAmount, eventId: params.eventId },
+        });
+        return { duplicate: false, updatedOrderNumber: null };
+      }
+      if (o.paymentStatus === "pending" || o.paymentStatus === "failed") {
         await tx.update(order).set({ paymentStatus: "paid", paymentMethod: "online" }).where(eq(order.id, o.id));
         return { duplicate: false, updatedOrderNumber: o.number };
       }
@@ -137,6 +164,17 @@ export async function processRazorpayWebhookEvent(
     } else if (params.eventType === "refund.processed") {
       const [o] = await tx.select().from(order).where(eq(order.number, orderNumber)).limit(1).for("update");
       if (o && o.paymentStatus === "paid") {
+        const refundedAmount = refundEntity?.amount;
+        if (typeof refundedAmount === "number" && refundedAmount < o.totalPaise) {
+          await tx.insert(auditLog).values({
+            actorId: null,
+            action: "payment.partial_refund",
+            entity: "order",
+            entityId: o.number,
+            data: { expectedPaise: o.totalPaise, refundedAmount, eventId: params.eventId },
+          });
+          return { duplicate: false, updatedOrderNumber: null };
+        }
         await tx.update(order).set({ paymentStatus: "refunded" }).where(eq(order.id, o.id));
         return { duplicate: false, updatedOrderNumber: o.number };
       }

@@ -17,15 +17,21 @@ const text = (min: number, max: number, what: string) =>
 /** Escape SQL LIKE / ILIKE wildcards so user search terms match literally. */
 export const escapeLike = (s: string) => s.replace(/[\\%_]/g, "\\$&");
 
-/** Allow only HTTPS URLs (blocks javascript:, data:, vbscript:, http:// phishing links). */
+/** Allow only HTTPS URLs without embedded credentials (blocks javascript:, data:, vbscript:, http://). */
 export function isSafeHttpsUrl(raw: string): boolean {
   try {
     const u = new URL(raw);
-    return u.protocol === "https:" && u.hostname.length > 0;
+    return u.protocol === "https:" && u.hostname.length > 0 && !u.username && !u.password;
   } catch {
     return false;
   }
 }
+
+export const orderNumberInput = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .regex(/^[A-Z0-9-]{3,20}$/, { error: "Invalid order number." });
 
 export const mobile = z.string().transform((v, ctx) => {
   const n = normalizeIndianMobile(v);
@@ -127,18 +133,21 @@ export const newsletterInput = z.object({
 /* ───────────── a piece added in the back office ───────────── */
 
 const ids = <T extends { id: string }>(list: T[]) => list.map((x) => x.id) as [T["id"], ...T["id"][]];
-/** only photos this site stored itself, with matching UUID for full and thumbnail */
+const UUID_RE = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
+const SRC_RE = new RegExp(`^\\/uploads\\/(${UUID_RE})\\.webp$`);
+const THUMB_RE = new RegExp(`^\\/uploads\\/(${UUID_RE})-sm\\.webp$`);
+/** only photos this site stored itself, with matching canonical UUID for full and thumbnail */
 const photo = z
   .object({
-    src: z.string().regex(/^\/uploads\/([a-f0-9-]{36})\.webp$/),
-    thumb: z.string().regex(/^\/uploads\/([a-f0-9-]{36})-sm\.webp$/),
+    src: z.string().regex(SRC_RE),
+    thumb: z.string().regex(THUMB_RE),
     w: z.number().int().positive().max(20_000),
     h: z.number().int().positive().max(20_000),
   })
   .refine(
     (p) => {
-      const a = p.src.match(/^\/uploads\/([a-f0-9-]{36})\.webp$/)?.[1];
-      const b = p.thumb.match(/^\/uploads\/([a-f0-9-]{36})-sm\.webp$/)?.[1];
+      const a = p.src.match(SRC_RE)?.[1];
+      const b = p.thumb.match(THUMB_RE)?.[1];
       return Boolean(a && b && a === b);
     },
     { error: "Photo and thumbnail must refer to the same upload." },

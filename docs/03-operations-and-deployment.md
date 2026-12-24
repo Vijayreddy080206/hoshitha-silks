@@ -6,23 +6,28 @@ Copy `web/.env.example` to `web/.env.local` (never commit `.env.local`).
 ### Required in Production
 - `BETTER_AUTH_URL`: public `https://` origin (e.g. `https://hoshitha.in`)
 - `BETTER_AUTH_SECRET`: cryptographically random string, **≥ 32 characters**
-- `DATABASE_URL`: managed PostgreSQL connection string (Neon, Supabase, RDS, etc.)
+- `DATABASE_URL`: managed PostgreSQL 17 connection string (Neon, Supabase, RDS, etc.)
 - `SKIP_AUTO_MIGRATE=true` when running `npm --prefix web run db:migrate` as a deploy step
 - `STAFF_PHONES` and/or `STAFF_EMAILS`: comma-separated **verified** identities allowed into `/admin`
-- `SMS_PROVIDER` (`msg91` or `twilio`) + provider keys
-- `EMAIL_PROVIDER=resend` + `RESEND_API_KEY` + `EMAIL_FROM`
-- `CRON_SECRET`: random string ≥ 16 chars for `POST /api/internal/dispatch-messages`
+- `SMS_PROVIDER` (`msg91` or `twilio`) + provider keys (`MSG91_AUTH_KEY`, templates, or Twilio creds)
+- `EMAIL_PROVIDER=resend` + `RESEND_API_KEY` + verified domain `EMAIL_FROM`
+- `CRON_SECRET`: random string ≥ 16 chars (32+ recommended) for `POST /api/internal/dispatch-messages` and `GET /api/internal/health`
 
 ### Optional / External Integrations Pending Credentials
-- **Razorpay (UPI, cards, net banking):** `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`
-  - Webhook endpoint: `POST /api/webhooks/razorpay`
-  - Events to subscribe: `payment.captured`, `payment.failed`, `refund.processed`
-- **Reverse proxy IP header:** `TRUSTED_PROXY_IP_HEADER` (only set when the proxy strips client-supplied headers, e.g. `cf-connecting-ip`)
-- **Object storage (S3 / R2 / Blob):** replace `localPhotoStorage` in `web/src/backend/storage/photos.ts` before deploying to stateless/serverless hosts
+| Integration | Required Env Vars | Live Status |
+|---|---|---|
+| PostgreSQL 17 | `DATABASE_URL`, `DATABASE_POOL_MAX` | Schema & verifier script ready; awaiting hosted DB |
+| Razorpay (UPI/cards/netbanking) | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` | Boundary verified (fail-closed `503`); awaiting keys |
+| MSG91 / Twilio SMS | `SMS_PROVIDER`, `MSG91_*` or `TWILIO_*` | Timeouts & error handling verified; awaiting keys |
+| Resend Email | `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, `EMAIL_FROM` | Timeouts & sandbox-sender warning ready; awaiting keys |
+| Object Storage (S3/R2/Blob) | Adapter swap in `web/src/backend/storage/photos.ts` | `PhotoStorage` interface complete (`save`/`read`/`exists`/`remove`/`usageBytes`); awaiting bucket |
+| Reverse Proxy IP Trust | `TRUSTED_PROXY_IP_HEADER` (single-value header, e.g. `cf-connecting-ip`) | Rightmost-hop / single-value policy ready; **never** pass unstripped XFF to Better Auth |
+| GST Tax Invoice | `SELLER_GSTIN` | Inclusive invoice calculator verified; verify HSN/rates with CA |
+| Store Contact Details | `web/src/shared/site.ts` | Still contains placeholder WhatsApp & email |
 
 ## 2. Deployment & Database Migrations
-1. Back up the database first (`pg_dump` or Neon/Supabase snapshot).
-2. Run standalone migrations (serialized with PostgreSQL advisory lock):
+1. Back up the database first (`pg_dump -Fc` or managed PITR snapshot).
+2. Run standalone migrations (serialized with a dedicated-client PostgreSQL advisory lock):
    ```bash
    DATABASE_URL="postgres://..." npm --prefix web run db:migrate
    ```
@@ -31,41 +36,52 @@ Copy `web/.env.example` to `web/.env.local` (never commit `.env.local`).
    npm --prefix web run build
    SKIP_AUTO_MIGRATE=true npm --prefix web run start
    ```
-4. Schedule the notification outbox worker every 1–5 minutes:
+4. Schedule the notification outbox & maintenance worker every 1–5 minutes:
    ```bash
-   curl -X POST https://your-domain.in/api/internal/dispatch-messages \
+   curl -fsS -X POST https://your-domain.in/api/internal/dispatch-messages \
      -H "Authorization: Bearer $CRON_SECRET"
    ```
+   This atomically dispatches due notifications AND prunes `rate_limit` rows older than 24h.
 
-## 3. Backups & Restoration Drill
-### Local (Embedded PGlite + Uploads)
+## 3. Backups, Retention, Encryption & Restoration Drill
+### Policy (Recommended for Production)
+- **Schedule:** Automated daily full PostgreSQL backup + continuous WAL / Point-in-Time Recovery (PITR) on managed Postgres (Neon / Supabase / RDS).
+- **Retention:** 7 daily, 4 weekly, 12 monthly encrypted snapshots (plus accounting retention for order history).
+- **Encryption:** AES-256 at rest on backup storage, TLS in transit; keep encryption keys outside the repo.
+- **Integrity check:** Monthly automated restore drill into an isolated staging DB.
+
+### Local Backup & Restore Drill (Embedded PGlite + Uploads)
 1. Stop the site (`Ctrl+C`).
-2. Copy the entire `web/.data/` folder (`pglite/` and `uploads/`).
-3. Restore by replacing `web/.data/` while stopped, then restarting.
+2. Copy the entire `web/.data/` folder (`pglite/` and `uploads/`) to encrypted backup storage.
+3. Restore by copying back to `web/.data/` while stopped, then starting and checking `/api/health`.
 
-### Production (PostgreSQL)
+### Production PostgreSQL Backup & Restore
 ```bash
-# Backup
-pg_dump "$DATABASE_URL" -Fc -f hoshitha-$(date +%F).dump
+# Backup (compressed custom format)
+pg_dump "$DATABASE_URL" -Fc --no-owner --no-acl -f "hoshitha-$(date +%F).dump"
 
-# Restore to a clean staging database to verify
-pg_restore --no-owner --clean --if-exists -d "$STAGING_DATABASE_URL" hoshitha-YYYY-MM-DD.dump
+# Verify archive integrity without modifying any DB
+pg_restore --list "hoshitha-YYYY-MM-DD.dump" | head -n 40
+
+# Restore into a separate isolated staging DB
+pg_restore --no-owner --no-acl --clean --if-exists -d "$STAGING_DATABASE_URL" "hoshitha-YYYY-MM-DD.dump"
 ```
-Always test restores periodically against a non-production database before trusting backups.
+Post-restore verification checks:
+1. Row counts match source for `user`, `product`, `order`, `order_item`, `order_message`, `audit_log`.
+2. Monetary sum check: `SELECT sum(total_paise) FROM "order"` matches source exactly.
+3. Integrity check: `SELECT count(*) FROM "order" WHERE total_paise != subtotal_paise + extras_paise + shipping_paise` returns `0`.
+4. Smoke check: `GET /api/health` returns `200 {"ok":true}`.
 
-## 4. Rollback Procedure
-1. Roll back application deployment to the previous immutable release/commit.
-2. All schema migrations in `src/database/migrations/` are additive/non-destructive (`0005` widens `integer` → `bigint`, adds check constraints, indexes, and new tables), so prior app builds stay compatible in almost all cases.
-3. Only restore a `pg_dump` snapshot if a data corruption event occurred (never run destructive `DROP` scripts in production).
+## 4. Rollback & Incident Response
+1. **Application rollback:** Redeploy previous immutable build/commit. All migrations through `0005` are non-destructive and additive (`integer → bigint` acquires `ACCESS EXCLUSIVE` briefly during migration; new checks/indexes/tables). Note: prior app builds assume values fit within `int4`.
+2. **Irreversible migrations:** Never issue destructive `DROP`/`TRUNCATE` in place. Use expand/contract (add new column → backfill → switch reads/writes → drop later in a separate release).
+3. **Database corruption / bad write:** Freeze traffic (maintenance page), capture a forensic `pg_dump`, restore from the latest clean PITR timestamp into a new database, verify checks above, then swap `DATABASE_URL`.
+4. **Incident triage endpoints:**
+   - Public liveness: `GET /api/health` → `200 {"ok":true}` or `503 {"ok":false}`
+   - Authenticated diagnostics: `GET /api/internal/health` (`Authorization: Bearer $CRON_SECRET`) → DB status, outbox queue counts (`pending`/`sending`/`retrying`/`exhausted`), storage usage vs quota, integration config flags.
+   - Structured logs: JSON lines from `src/backend/logger.ts` with automatic redaction of secrets, passwords, tokens, OTP codes, cookies, and API keys. Key stdout log events to alert on: `internal.health_failed`, `worker.unauthorized`, `worker.dispatch_failed`, `auth.blocked_admin_path`, `webhook.razorpay_invalid_signature`, `webhook.razorpay_failed`, `email.using_sandbox_sender`. Payment reconciliation mismatches/warnings (`payment.reconciliation_*`, `payment.partial_refund`) are persisted in the **`audit_log`** database table.
 
-## 5. Health & Monitoring
-- **Liveness / DB readiness:** `GET /api/health` returns `200 {"ok":true}` or `503 {"ok":false}` (does not leak internal engine details).
-- **Structured logs:** JSON lines emitted via `src/backend/logger.ts` with automatic redaction of secrets, passwords, tokens, OTP codes, cookies, and API keys.
-- **Notification queue health:** shown in `/admin` Overview when messages are retrying or exhausted, and returned from `POST /api/internal/dispatch-messages`.
-
-## 6. Known Limitations Before Launch
-- `web/src/shared/site.ts` still contains placeholder WhatsApp (`919999999999`) and email (`hello@hoshitha.example`).
-- `web/src/backend/storage/photos.ts` writes to local disk (`web/.data/uploads`). Serverless / multi-instance deployments require an object storage adapter (S3 / R2 / Vercel Blob).
-- Online payments (Razorpay), SMS (MSG91/Twilio), email (Resend), and live courier tracking APIs require real merchant/provider credentials.
-- `next` in `package.json` is currently `16.5.0`; upgrade to `16.5.3` when convenient (see final audit notes).
-- `drizzle-kit` has a transitive dev-only moderate `esbuild <= 0.24.2` advisory (`npm audit`).
+## 5. Known Remaining Dependencies
+- **Dev-only advisory:** `drizzle-kit@0.31.11` depends transitively on `@esbuild-kit/esm-loader → esbuild <= 0.24.2` (moderate dev-server advisory GHSA-67mh-4wv8-2f99; no non-breaking upgrade exists yet). Not used in production runtime.
+- **Next.js:** Upgraded to `16.5.3` (matching `eslint-config-next@16.5.3`).
+- **Real PostgreSQL 17 CI verification:** Automated in `.github/workflows/ci.yml` via `scripts/verify-postgres.ts` and `npm run db:migrate`.

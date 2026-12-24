@@ -89,7 +89,7 @@ export async function adminOrders(input: unknown) {
 /** Export recent orders (up to 2,000) as formula-safe CSV for accounting/reconciliation. */
 export async function adminExportOrdersCsv(input?: unknown) {
   return run(async () => {
-    await requireStaff();
+    const staff = await requireStaff();
     const f = z.object({ status: z.string().optional() }).parse(input ?? {});
     const statusFilter = f.status && Object.hasOwn(NEXT_STATUS, f.status) ? (f.status as OrderStatus) : undefined;
     const db = await getDb();
@@ -111,6 +111,14 @@ export async function adminExportOrdersCsv(input?: unknown) {
       .where(statusFilter ? eq(order.status, statusFilter) : undefined)
       .orderBy(desc(order.createdAt))
       .limit(2000);
+
+    await db.insert(auditLog).values({
+      actorId: staff.id,
+      action: "orders.export_csv",
+      entity: "order",
+      entityId: statusFilter ?? "all",
+      data: { rows: rows.length, truncated: rows.length === 2000 },
+    });
 
     const header = ["Order", "Date (IST)", "Status", "Payment Method", "Payment Status", "Subtotal (INR)", "Extras (INR)", "Shipping (INR)", "Total (INR)", "Customer", "City", "State", "Phone"];
     const lines = [

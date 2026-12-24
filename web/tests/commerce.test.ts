@@ -194,10 +194,12 @@ describe("payments, webhooks, coupons, GST invoice & shipping", () => {
 
   it("rejects HTTP 200 MSG91 error responses and validates PIN/shipping helpers honestly", async () => {
     process.env.SMS_PROVIDER = "msg91";
+    process.env.MSG91_AUTH_KEY = "test_auth_key";
     process.env.MSG91_ORDER_TEMPLATE_ID = "tpl_123";
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ type: "error", message: "Invalid template" }), { status: 200 })));
     await expect(sendSms("+919876543210", "body", { number: "HB-1" })).rejects.toThrow(/MSG91 rejected/i);
     delete process.env.SMS_PROVIDER;
+    delete process.env.MSG91_AUTH_KEY;
     delete process.env.MSG91_ORDER_TEMPLATE_ID;
 
     expect(describePincodeServiceability("000000").valid).toBe(false);

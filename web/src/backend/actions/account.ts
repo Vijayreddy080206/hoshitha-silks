@@ -15,7 +15,7 @@ import { messagesFor } from "@/backend/services/notifications";
 import { productBySlug } from "@/shared/catalog";
 import { logger } from "@/backend/logger";
 import { run, UserError } from "@/backend/result";
-import { addressInput, emailPasswordInput, measurementInput, uuidId } from "@/backend/validation";
+import { addressInput, emailPasswordInput, measurementInput, orderNumberInput, uuidId } from "@/backend/validation";
 
 const MAX_ADDRESSES = 10;
 const MAX_MEASUREMENTS = 6;
@@ -217,8 +217,9 @@ export async function deleteMeasurement(id: string) {
 export async function getOrder(number: string) {
   return run(async () => {
     const v = await requireViewer();
+    const orderNum = orderNumberInput.parse(number);
     const db = await getDb();
-    const [o] = await db.select().from(order).where(eq(order.number, number)).limit(1);
+    const [o] = await db.select().from(order).where(eq(order.number, orderNum)).limit(1);
     if (!o || (o.userId !== v.id && !v.isStaff)) throw new UserError("We could not find that order.");
     const rows = await db.select().from(orderItem).where(eq(orderItem.orderId, o.id));
     const slugs = [...new Set(rows.map((i) => i.slug))];

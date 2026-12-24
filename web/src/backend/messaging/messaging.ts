@@ -42,11 +42,13 @@ async function twilio(phone: string, body: string) {
 }
 
 async function msg91(templateId: string | undefined, phone: string, vars: Record<string, string>) {
+  const authKey = process.env.MSG91_AUTH_KEY;
+  if (!authKey) throw new Error("MSG91_AUTH_KEY is not set in .env.local");
   if (!templateId) throw new Error("MSG91 template id is not set in .env.local");
   const res = await fetch("https://control.msg91.com/api/v5/flow", {
     method: "POST",
     signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-    headers: { "content-type": "application/json", authkey: process.env.MSG91_AUTH_KEY ?? "" },
+    headers: { "content-type": "application/json", authkey: authKey },
     body: JSON.stringify({
       template_id: templateId,
       short_url: "0",
@@ -57,13 +59,14 @@ async function msg91(templateId: string | undefined, phone: string, vars: Record
   // MSG91 Flow API can return HTTP 200 with { type: "error", message: "..." }
   const text = await res.text().catch(() => "");
   if (text) {
+    let parsed: { type?: string; message?: string } | null = null;
     try {
-      const parsed = JSON.parse(text) as { type?: string; message?: string };
-      if (parsed.type === "error") {
-        throw new Error(`MSG91 rejected the message: ${(parsed.message ?? "unknown error").slice(0, 120)}`);
-      }
-    } catch (e) {
-      if (e instanceof Error && e.message.startsWith("MSG91 rejected")) throw e;
+      parsed = JSON.parse(text) as { type?: string; message?: string };
+    } catch {
+      parsed = null;
+    }
+    if (parsed?.type === "error") {
+      throw new Error(`MSG91 rejected the message: ${(parsed.message ?? "unknown error").slice(0, 120)}`);
     }
   }
 }
@@ -96,16 +99,17 @@ export async function sendEmail(to: string, subject: string, text: string, link?
   const provider = process.env.EMAIL_PROVIDER;
 
   if (provider === "resend") {
+    const apiKey = process.env.RESEND_API_KEY;
+    if (!apiKey) throw new Error("RESEND_API_KEY is not set in .env.local");
+    const from = process.env.EMAIL_FROM ?? "Hoshitha Boutique <onboarding@resend.dev>";
+    if (!isDev && from.includes("onboarding@resend.dev")) {
+      logger.warn("email.using_sandbox_sender");
+    }
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
       signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-      headers: { authorization: `Bearer ${process.env.RESEND_API_KEY ?? ""}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        from: process.env.EMAIL_FROM ?? "Hoshitha Boutique <onboarding@resend.dev>",
-        to,
-        subject,
-        text,
-      }),
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ from, to, subject, text }),
     });
     if (!res.ok) throw new Error(`Resend refused the email (${res.status})`);
     return;

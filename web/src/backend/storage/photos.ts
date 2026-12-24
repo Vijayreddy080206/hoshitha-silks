@@ -24,7 +24,9 @@ import { UserError } from "@/backend/result";
 
 export const MAX_PHOTO_BYTES = 12 * 1024 * 1024;
 export const MAX_INPUT_PIXELS = 40_000_000;
-export const MAX_STORAGE_BYTES = Number(process.env.UPLOADS_QUOTA_BYTES ?? 500 * 1024 * 1024);
+const DEFAULT_QUOTA_BYTES = 500 * 1024 * 1024;
+const rawQuota = Number(process.env.UPLOADS_QUOTA_BYTES);
+export const MAX_STORAGE_BYTES = Number.isFinite(rawQuota) && rawQuota > 0 ? rawQuota : DEFAULT_QUOTA_BYTES;
 
 const READABLE = ["jpeg", "png", "webp", "avif", "tiff", "heif"];
 const NAME = /^[a-f0-9-]{36}(-sm)?\.webp$/;
@@ -44,6 +46,7 @@ export interface PhotoStorage {
   save(file: Blob): Promise<Photo>;
   read(name: string): Promise<Buffer | null>;
   exists(src: string): Promise<boolean>;
+  remove(src: string): Promise<boolean>;
   usageBytes(): Promise<number>;
 }
 
@@ -189,9 +192,22 @@ export async function cleanupOrphanPhotos(referencedUrls: Set<string>, minAgeMs 
   return removed;
 }
 
+/** Safely delete a stored photo (refuses anything outside the strict upload filename format). */
+export async function deletePhoto(urlPath: string): Promise<boolean> {
+  const m = urlPath.match(/^\/uploads\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:-sm)?\.webp)$/);
+  if (!m) return false;
+  try {
+    await unlink(/*turbopackIgnore: true*/ join(/*turbopackIgnore: true*/ uploadsDir(), m[1]));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export const localPhotoStorage: PhotoStorage = {
   save: savePhoto,
   read: readPhoto,
   exists: photoExists,
+  remove: deletePhoto,
   usageBytes: storageUsageBytes,
 };

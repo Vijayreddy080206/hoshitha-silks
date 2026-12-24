@@ -1,6 +1,6 @@
 import "server-only";
 import { headers } from "next/headers";
-import { sql } from "drizzle-orm";
+import { lt, sql } from "drizzle-orm";
 import type { DB } from "@/database";
 import { rateLimit } from "@/database/schema";
 import { clientIpFromHeaders } from "@/backend/ip";
@@ -8,24 +8,26 @@ import { clientIpFromHeaders } from "@/backend/ip";
 /**
  * Rate limiting for public forms and sensitive actions.
  *
- * - `allow()`: bounded in-memory sliding window (TTL-evicted, capped at MAX_BUCKETS) for
- *   lightweight public forms.
- * - `allowDb()`: PostgreSQL-backed fixed window stored in `rate_limit`, safe across
- *   multiple server instances and restarts (used for per-phone OTP cooldowns and order caps).
+ * - `allow()`: bounded in-memory sliding window per key with its own `windowMs`
+ *   (so mixed-window callers never prematurely evict each other), TTL-swept and
+ *   capped at MAX_BUCKETS.
+ * - `allowDb()`: atomic PostgreSQL-backed fixed window stored in `rate_limit`, safe
+ *   across multiple server instances and restarts.
+ * - `pruneRateLimits()`: removes stale `rate_limit` rows (called from cron worker).
  */
 const MAX_BUCKETS = 5_000;
-const g = globalThis as unknown as { __hoshithaHits?: Map<string, number[]>; __hoshithaHitsLastSweep?: number };
-const hits = (): Map<string, number[]> => (g.__hoshithaHits ??= new Map());
+type Bucket = { times: number[]; windowMs: number };
+const g = globalThis as unknown as { __hoshithaHitsV2?: Map<string, Bucket>; __hoshithaHitsLastSweep?: number };
+const hits = (): Map<string, Bucket> => (g.__hoshithaHitsV2 ??= new Map());
 
-function sweep(map: Map<string, number[]>, now: number, windowMs: number) {
+function sweep(map: Map<string, Bucket>, now: number) {
   if (now - (g.__hoshithaHitsLastSweep ?? 0) < 30_000 && map.size < MAX_BUCKETS) return;
   g.__hoshithaHitsLastSweep = now;
-  for (const [k, times] of map) {
-    const alive = times.filter((t) => now - t < windowMs);
+  for (const [k, b] of map) {
+    const alive = b.times.filter((t) => now - t < b.windowMs);
     if (alive.length === 0) map.delete(k);
-    else map.set(k, alive);
+    else map.set(k, { times: alive, windowMs: b.windowMs });
   }
-  // hard cap to guarantee bounded memory even under distributed flooding
   if (map.size >= MAX_BUCKETS) {
     const drop = Math.floor(MAX_BUCKETS / 4);
     let i = 0;
@@ -42,11 +44,12 @@ export async function allow(bucket: string, max: number, windowMs: number) {
   const key = `${bucket}:${ip}`;
   const now = Date.now();
   const map = hits();
-  sweep(map, now, windowMs);
-  const recent = (map.get(key) ?? []).filter((t) => now - t < windowMs);
+  sweep(map, now);
+  const existing = map.get(key);
+  const recent = (existing?.times ?? []).filter((t) => now - t < windowMs);
   if (recent.length >= max) return false;
   recent.push(now);
-  map.set(key, recent);
+  map.set(key, { times: recent, windowMs });
   return true;
 }
 
@@ -66,4 +69,14 @@ export async function allowDb(db: DB, key: string, max: number, windowMs: number
     RETURNING count
   `)) as unknown as { rows: { count: number }[] };
   return (rows.rows[0]?.count ?? max + 1) <= max;
+}
+
+/** Delete expired rate_limit rows older than `maxAgeMs` (default 24h). */
+export async function pruneRateLimits(db: DB, maxAgeMs = 24 * 60 * 60 * 1000): Promise<number> {
+  const cutoff = Date.now() - maxAgeMs;
+  const deleted = await db
+    .delete(rateLimit)
+    .where(lt(rateLimit.lastRequest, cutoff))
+    .returning({ id: rateLimit.id });
+  return deleted.length;
 }

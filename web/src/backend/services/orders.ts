@@ -1,5 +1,5 @@
 import "server-only";
-import { and, asc, count, desc, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import type { DB } from "@/database";
 import {
   address,
@@ -121,11 +121,11 @@ export async function placeOrder(db: DB, buyer: Buyer, input: unknown) {
       const rows = await tx.select().from(product).where(inArray(product.slug, slugs));
       const bySlug = new Map(rows.map((r) => [r.slug, r]));
 
-      // Deterministic productId lock ordering prevents deadlocks when concurrent carts overlap
+      // Deterministic locale-independent productId lock ordering prevents deadlocks when concurrent carts overlap
       const sortedLines = [...merged.values()].sort((a, b) => {
         const idA = bySlug.get(a.slug)?.id ?? a.slug;
         const idB = bySlug.get(b.slug)?.id ?? b.slug;
-        return idA.localeCompare(idB);
+        return idA < idB ? -1 : idA > idB ? 1 : 0;
       });
 
       // Normalize category-irrelevant options after loading products so sarees cannot bypass MAX_LINE_QTY via bogus sizes
@@ -169,11 +169,11 @@ export async function placeOrder(db: DB, buyer: Buyer, input: unknown) {
           ? { blouse, stitching: !!l.stitching && blouse === "with", giftWrap: l.giftWrap }
           : { size: l.size, giftWrap: l.giftWrap };
 
-        // Guarded atomic stock decrement
+        // Guarded atomic stock decrement re-checking active + non-deleted state (closes TOCTOU window)
         const taken = await tx
           .update(product)
           .set({ stock: sql`${product.stock} - ${l.qty}` })
-          .where(and(eq(product.id, row.id), gte(product.stock, l.qty)))
+          .where(and(eq(product.id, row.id), eq(product.active, true), isNull(product.deletedAt), gte(product.stock, l.qty)))
           .returning({ stock: product.stock });
         if (!taken.length) {
           throw new UserError(
@@ -251,7 +251,11 @@ export async function placeOrder(db: DB, buyer: Buyer, input: unknown) {
 /** Put every piece of an order back on the shelf (a cancellation or a return), in deterministic order. */
 async function restock(tx: Parameters<Parameters<DB["transaction"]>[0]>[0], orderId: string) {
   const items = await tx.select().from(orderItem).where(eq(orderItem.orderId, orderId));
-  const sorted = [...items].sort((a, b) => (a.productId ?? "").localeCompare(b.productId ?? ""));
+  const sorted = [...items].sort((a, b) => {
+    const idA = a.productId ?? "";
+    const idB = b.productId ?? "";
+    return idA < idB ? -1 : idA > idB ? 1 : 0;
+  });
   for (const i of sorted) {
     if (i.productId) {
       await tx
