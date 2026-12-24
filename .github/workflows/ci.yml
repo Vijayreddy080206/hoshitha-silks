@@ -51,8 +51,10 @@ jobs:
       - name: Install dependencies (strict lockfile)
         run: npm ci
 
-      - name: Typecheck
-        run: npm run typecheck
+      - name: Typecheck (after next typegen)
+        run: |
+          npx next typegen
+          npm run typecheck
 
       - name: Lint (including architecture layer rules)
         run: npm run lint
