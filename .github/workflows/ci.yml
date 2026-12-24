@@ -96,8 +96,9 @@ jobs:
           psql "$SRC_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO \"order\" (number, user_id, subtotal_paise, extras_paise, shipping_paise, total_paise, contact_phone, ship_to, idempotency_key) VALUES ('HB-BK001','bk_u1',3850000000,0,0,3850000000,'+919900112233','{\"fullName\":\"Backup Buyer\",\"city\":\"Chennai\",\"state\":\"Tamil Nadu\",\"pincode\":\"600004\"}'::jsonb,'bk-idem-1') ON CONFLICT DO NOTHING;"
           pg_dump "$SRC_URL" -Fc --no-owner --no-acl -f /tmp/hoshitha_ci.dump
           echo "Archive entry count: $(pg_restore --list /tmp/hoshitha_ci.dump | wc -l)"
-          psql "$SRC_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS hb_restore_ci WITH (FORCE); CREATE DATABASE hb_restore_ci;"
-          pg_restore --no-owner --no-acl --clean --if-exists -d "$RESTORE_URL" /tmp/hoshitha_ci.dump
+          psql "$SRC_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS hb_restore_ci WITH (FORCE);"
+          psql "$SRC_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE hb_restore_ci;"
+          pg_restore --no-owner --no-acl -v -d "$RESTORE_URL" /tmp/hoshitha_ci.dump
           SRC_SUM=$(psql "$SRC_URL" -tAc "SELECT COALESCE(sum(total_paise),0)::text FROM \"order\";")
           RST_SUM=$(psql "$RESTORE_URL" -tAc "SELECT COALESCE(sum(total_paise),0)::text FROM \"order\";")
           BAD=$(psql "$RESTORE_URL" -tAc "SELECT count(*)::int FROM \"order\" WHERE total_paise != subtotal_paise + extras_paise + shipping_paise;")
