@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: hoshitha
+          POSTGRES_PASSWORD: hoshitha_ci_password
+          POSTGRES_DB: hoshitha_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint (including architecture layer rules)
+        run: npm run lint
+
+      - name: Unit & PGlite integration tests
+        run: npm test
+
+      - name: Verify Postgres migrations apply cleanly
+        env:
+          DATABASE_URL: postgres://hoshitha:hoshitha_ci_password@localhost:5432/hoshitha_ci
+        run: npm run db:migrate
+
+      - name: Production build
+        env:
+          BETTER_AUTH_SECRET: ci-build-placeholder-secret-at-least-32-chars-long
+          BETTER_AUTH_URL: https://example.invalid
+        run: npm run build

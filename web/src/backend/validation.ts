@@ -14,6 +14,19 @@ const text = (min: number, max: number, what: string) =>
     .min(min, { error: `Please enter ${what}.` })
     .max(max, { error: `${what[0].toUpperCase()}${what.slice(1)} is too long.` });
 
+/** Escape SQL LIKE / ILIKE wildcards so user search terms match literally. */
+export const escapeLike = (s: string) => s.replace(/[\\%_]/g, "\\$&");
+
+/** Allow only HTTPS URLs (blocks javascript:, data:, vbscript:, http:// phishing links). */
+export function isSafeHttpsUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && u.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export const mobile = z.string().transform((v, ctx) => {
   const n = normalizeIndianMobile(v);
   if (!n) {
@@ -22,6 +35,8 @@ export const mobile = z.string().transform((v, ctx) => {
   }
   return n;
 });
+
+export const uuidId = z.uuid({ error: "Invalid identifier." });
 
 export const addressInput = z.object({
   label: z.string().trim().max(20).default("Home"),
@@ -41,7 +56,12 @@ export const addressInput = z.object({
 export type AddressInput = z.infer<typeof addressInput>;
 
 /** inches with up to one decimal (e.g. 34.5), stored as tenths */
-const inches = z.number().min(4, { error: "That measurement looks too small." }).max(70, { error: "That measurement looks too large." }).optional().nullable();
+const inches = z
+  .number()
+  .min(4, { error: "That measurement looks too small." })
+  .max(70, { error: "That measurement looks too large." })
+  .optional()
+  .nullable();
 export const measurementInput = z.object({
   label: z.string().trim().min(1).max(30).default("My blouse"),
   bust: inches,
@@ -90,7 +110,12 @@ export const statusInput = z.object({
   number: z.string().min(3).max(20),
   status: z.enum(ORDER_STATUSES),
   note: z.string().trim().max(300).optional(),
-  trackingUrl: z.url({ error: "The tracking link should start with https://" }).max(300).optional().or(z.literal("")),
+  trackingUrl: z
+    .string()
+    .trim()
+    .max(300)
+    .refine((v) => v === "" || isSafeHttpsUrl(v), { error: "The tracking link must start with https://" })
+    .optional(),
 });
 
 export const newsletterInput = z.object({
@@ -102,13 +127,22 @@ export const newsletterInput = z.object({
 /* ───────────── a piece added in the back office ───────────── */
 
 const ids = <T extends { id: string }>(list: T[]) => list.map((x) => x.id) as [T["id"], ...T["id"][]];
-/** only photos this site stored itself (backend/storage/photos.ts) */
-const photo = z.object({
-  src: z.string().regex(/^\/uploads\/[a-f0-9-]{36}\.webp$/),
-  thumb: z.string().regex(/^\/uploads\/[a-f0-9-]{36}-sm\.webp$/),
-  w: z.number().int().positive().max(20_000),
-  h: z.number().int().positive().max(20_000),
-});
+/** only photos this site stored itself, with matching UUID for full and thumbnail */
+const photo = z
+  .object({
+    src: z.string().regex(/^\/uploads\/([a-f0-9-]{36})\.webp$/),
+    thumb: z.string().regex(/^\/uploads\/([a-f0-9-]{36})-sm\.webp$/),
+    w: z.number().int().positive().max(20_000),
+    h: z.number().int().positive().max(20_000),
+  })
+  .refine(
+    (p) => {
+      const a = p.src.match(/^\/uploads\/([a-f0-9-]{36})\.webp$/)?.[1];
+      const b = p.thumb.match(/^\/uploads\/([a-f0-9-]{36})-sm\.webp$/)?.[1];
+      return Boolean(a && b && a === b);
+    },
+    { error: "Photo and thumbnail must refer to the same upload." },
+  );
 const line = z.string().trim().min(1).max(120);
 
 export const productInput = z.object({
@@ -117,7 +151,11 @@ export const productInput = z.object({
   name: z.string().trim().min(2, { error: "Please give the piece a name." }).max(60, { error: "Keep the name under 60 letters." }),
   category: z.enum(["silk", "daily", "lehenga"], { error: "Choose silk saree, daily wear or lehenga." }),
   weave: z.enum(ids(WEAVES)).nullable().default(null),
-  price: z.number({ error: "Please enter the price." }).int({ error: "Price in whole rupees, please." }).min(1, { error: "Please enter the price." }).max(10_00_000),
+  price: z
+    .number({ error: "Please enter the price." })
+    .int({ error: "Price in whole rupees, please." })
+    .min(1, { error: "Please enter the price." })
+    .max(10_00_000),
   stock: z.number({ error: "How many do you have?" }).int().min(0).max(10_000),
   colour: z.string().trim().max(120).default(""),
   colourFamily: z.enum(ids(COLOURS), { error: "Choose the main colour." }),
@@ -129,3 +167,11 @@ export const productInput = z.object({
   active: z.boolean().default(true),
 });
 export type ProductInput = z.infer<typeof productInput>;
+
+/** quick price/stock/on-sale update in the back office */
+export const quickProductUpdateInput = z.object({
+  slug,
+  price: z.number().int().min(1, { error: "Price must be at least ₹1." }).max(1_000_000).optional(),
+  stock: z.number().int().min(0).max(10_000).optional(),
+  active: z.boolean().optional(),
+});

@@ -154,6 +154,7 @@ function Orders({ orders }: { orders: Account["orders"] }) {
 
 function Addresses({ rows, viewer, onChange }: { rows: AddressRow[]; viewer: Account["viewer"]; onChange: () => Promise<void> }) {
   const [editing, setEditing] = useState<AddressRow | "new" | null>(rows.length ? null : "new");
+  const [err, setErr] = useState<string | null>(null);
   if (editing)
     return (
       <div className="max-w-3xl">
@@ -201,7 +202,9 @@ function Addresses({ rows, viewer, onChange }: { rows: AddressRow[]; viewer: Acc
               <button
                 onClick={async () => {
                   if (!confirm("Remove this address?")) return;
-                  await deleteAddress(r.id);
+                  setErr(null);
+                  const res = await deleteAddress(r.id);
+                  if (!res.ok) return setErr(res.error);
                   await onChange();
                 }}
                 className="hb-link text-ivory/50"
@@ -212,6 +215,7 @@ function Addresses({ rows, viewer, onChange }: { rows: AddressRow[]; viewer: Acc
           </article>
         ))}
       </div>
+      {err && <div className="mt-5"><Notice>{err}</Notice></div>}
       <Button variant="line" className="mt-8 text-ivory" onClick={() => setEditing("new")}>
         Add an address
       </Button>
@@ -223,6 +227,7 @@ function Addresses({ rows, viewer, onChange }: { rows: AddressRow[]; viewer: Acc
 
 function Measurements({ rows, onChange }: { rows: MeasurementRow[]; onChange: () => Promise<void> }) {
   const [editing, setEditing] = useState<MeasurementRow | "new" | null>(null);
+  const [err, setErr] = useState<string | null>(null);
   if (editing)
     return (
       <div className="max-w-4xl">
@@ -268,7 +273,9 @@ function Measurements({ rows, onChange }: { rows: MeasurementRow[]; onChange: ()
               <button
                 onClick={async () => {
                   if (!confirm("Remove these measurements?")) return;
-                  await deleteMeasurement(r.id);
+                  setErr(null);
+                  const res = await deleteMeasurement(r.id);
+                  if (!res.ok) return setErr(res.error);
                   await onChange();
                 }}
                 className="hb-link text-ivory/50"
@@ -279,6 +286,7 @@ function Measurements({ rows, onChange }: { rows: MeasurementRow[]; onChange: ()
           </article>
         ))}
       </div>
+      {err && <div className="mt-5"><Notice>{err}</Notice></div>}
       <Button variant="line" className="mt-8 text-ivory" onClick={() => setEditing("new")}>
         {rows.length ? "Add another set" : "Add my measurements"}
       </Button>
@@ -537,14 +545,27 @@ function Devices() {
   const [list, setList] = useState<{ id: string; token: string; userAgent?: string | null; updatedAt: Date; createdAt: Date }[] | null>(null);
   const [current, setCurrent] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
   const [version, setVersion] = useState(0);
   useEffect(() => {
     let alive = true;
-    Promise.all([authClient.listSessions(), authClient.getSession()]).then(([{ data }, s]) => {
-      if (!alive) return;
-      setList((data as typeof list) ?? []);
-      setCurrent(s.data?.session.token ?? null);
-    });
+    Promise.all([authClient.listSessions(), authClient.getSession()])
+      .then(([{ data, error }, s]) => {
+        if (!alive) return;
+        if (error) {
+          setErr("Could not load your active devices right now.");
+          setList([]);
+          return;
+        }
+        setErr(null);
+        setList((data as typeof list) ?? []);
+        setCurrent(s.data?.session.token ?? null);
+      })
+      .catch(() => {
+        if (!alive) return;
+        setErr("Could not load your active devices right now.");
+        setList([]);
+      });
     return () => {
       alive = false;
     };
@@ -552,6 +573,7 @@ function Devices() {
   return (
     <div>
       <h2 className="text-[0.62rem] uppercase tracking-[0.35em] text-gold-light">Signed in on</h2>
+      {err && <div className="mt-4"><Notice>{err}</Notice></div>}
       <ul className="mt-5 divide-y divide-ivory/10 border-y border-ivory/10">
         {list === null && <li className="py-4 text-sm text-ivory/50">Loading…</li>}
         {list?.map((s) => (

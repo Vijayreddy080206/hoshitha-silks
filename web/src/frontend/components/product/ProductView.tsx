@@ -12,6 +12,7 @@ import { useT } from "@/frontend/i18n";
 import { whatsappLink } from "@/shared/site";
 import { useCurtain } from "@/frontend/components/chrome/Curtain";
 import { useLivePiece, useShopPieces } from "@/frontend/state/live";
+import { describePincodeServiceability } from "@/shared/india";
 import PieceImage from "@/frontend/components/product/PieceImage";
 
 function Option({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
@@ -131,10 +132,15 @@ export default function ProductView({ product: p }: { product: Product }) {
     window.scrollTo(0, 0);
   }, [release, slug]);
 
-  // today's price and stock, as the back office set them
+  // today's price and stock, falling back to server-rendered piece data until /api/catalog resolves
   const live = useLivePiece(slug);
-  const soldOut = live.known && (!live.active || live.stock < 1);
-  const total = live.price + (saree && stitching ? STITCHING_PRICE : 0) + (gift ? GIFT_WRAP_PRICE : 0);
+  const effectiveStock = live.known ? live.stock : p.stock;
+  const effectiveActive = live.known ? live.active : !p.hidden;
+  const effectivePrice = live.known ? live.price : p.price;
+  const soldOut = !effectiveActive || effectiveStock < 1;
+  const activeStitching = saree && blouse === "with" && stitching;
+  const total = effectivePrice + (activeStitching ? STITCHING_PRICE : 0) + (gift ? GIFT_WRAP_PRICE : 0);
+  const pinInfo = describePincodeServiceability(pin);
   const film: AssetId = p.category === "lehenga" ? "V2" : p.category === "daily" ? "K2" : "V1";
   const also = [...pieces.filter((x) => x.slug !== slug && x.category === p.category), ...pieces.filter((x) => x.category !== p.category)].slice(0, 4);
 
@@ -143,7 +149,7 @@ export default function ProductView({ product: p }: { product: Product }) {
       setNeedSize(true);
       return;
     }
-    addToBag(saree ? { slug, blouse, stitching, giftWrap: gift } : { slug, size: size!, giftWrap: gift });
+    addToBag(saree ? { slug, blouse, stitching: activeStitching, giftWrap: gift } : { slug, size: size!, giftWrap: gift });
   };
 
   return (
@@ -172,7 +178,7 @@ export default function ProductView({ product: p }: { product: Product }) {
               {soldOut ? (
                 <p className="border-l border-ivory/20 pl-4 text-[0.6rem] uppercase tracking-[0.28em] text-[#f2a7ae]">Sold out</p>
               ) : (
-                live.stock <= 2 && <p className="border-l border-ivory/20 pl-4 text-[0.6rem] uppercase tracking-[0.28em] text-ivory/70">{live.stock === 1 ? "One of one" : `Only ${live.stock} left`}</p>
+                effectiveStock <= 2 && <p className="border-l border-ivory/20 pl-4 text-[0.6rem] uppercase tracking-[0.28em] text-ivory/70">{effectiveStock === 1 ? "One of one" : `Only ${effectiveStock} left`}</p>
               )}
             </div>
             <span className="mt-7 block h-px w-16 bg-gold/50" />
@@ -187,13 +193,25 @@ export default function ProductView({ product: p }: { product: Product }) {
                     <Option on={blouse === "with"} onClick={() => setBlouse("with")}>
                       {t("product.withBlouse")}
                     </Option>
-                    <Option on={blouse === "without"} onClick={() => setBlouse("without")}>
+                    <Option
+                      on={blouse === "without"}
+                      onClick={() => {
+                        setBlouse("without");
+                        setStitching(false);
+                      }}
+                    >
                       {t("product.withoutBlouse")}
                     </Option>
                   </div>
                 </div>
-                <label className="flex cursor-pointer items-center gap-3 text-sm text-ivory/80">
-                  <input type="checkbox" checked={stitching} onChange={(e) => setStitching(e.target.checked)} className="h-4 w-4 accent-[#c9a45c]" />
+                <label className={`flex items-center gap-3 text-sm ${blouse === "without" ? "cursor-not-allowed text-ivory/40" : "cursor-pointer text-ivory/80"}`}>
+                  <input
+                    type="checkbox"
+                    disabled={blouse === "without"}
+                    checked={activeStitching}
+                    onChange={(e) => setStitching(e.target.checked)}
+                    className="h-4 w-4 accent-[#c9a45c]"
+                  />
                   {t("product.stitching")} <span className="text-ivory/45">+{inr(STITCHING_PRICE)}</span>
                 </label>
               </div>
@@ -247,7 +265,7 @@ export default function ProductView({ product: p }: { product: Product }) {
                 className="min-w-0 flex-1 bg-transparent text-sm text-ivory outline-none placeholder:text-ivory/40"
                 aria-label="Pincode"
               />
-              <span className="text-[0.7rem] text-gold-light/80">{pin.length === 6 ? "Delivers in 4–7 days · COD available" : ""}</span>
+              <span className={`text-[0.7rem] ${pinInfo.valid ? "text-gold-light/80" : "text-[#f2a7ae]"}`}>{pinInfo.message}</span>
             </div>
             {/* the promises, at a glance */}
             <div className="mt-6 grid grid-cols-3 border-y border-ivory/10 text-center">

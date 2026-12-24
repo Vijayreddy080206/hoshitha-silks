@@ -27,6 +27,15 @@ async function Account() {
   if (viewer) {
     const res = await getAccount();
     if (res.ok) return <AccountDashboard initial={res.data} />;
+    return (
+      <main className="hb-room hb-room-umber flex min-h-screen items-center justify-center px-6 py-32 text-center" data-tone="dark">
+        <div className="max-w-md space-y-4">
+          <p className="text-[0.6rem] uppercase tracking-[0.45em] text-gold-light">Your account</p>
+          <h1 className="font-serif text-3xl text-ivory">We could not load your account right now.</h1>
+          <p className="text-sm text-ivory/60">{res.error}</p>
+        </div>
+      </main>
+    );
   }
   return <SignInRoom />;
 }

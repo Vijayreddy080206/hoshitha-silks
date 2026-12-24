@@ -2,17 +2,23 @@
 
 import Link from "next/link";
 import { useEffect } from "react";
-import { GIFT_WRAP_PRICE, SHIPPING, STITCHING_PRICE, useShop, type BagLine } from "@/frontend/state/shop";
+import { GIFT_WRAP_PRICE, SHIPPING, STITCHING_PRICE, lineKey, useShop, type BagLine } from "@/frontend/state/shop";
 import { inr, kindLine, type Product } from "@/shared/catalog";
+import { shippingFor } from "@/shared/pricing";
 import { useT } from "@/frontend/i18n";
 import { getLenis } from "@/frontend/providers/Providers";
 import { useLiveCatalogue, useProductLookup } from "@/frontend/state/live";
 import PieceImage from "@/frontend/components/product/PieceImage";
 
-export function linePrice(b: Pick<BagLine, "slug" | "stitching" | "giftWrap">, live: Record<string, { price: number }> | null | undefined, find: (slug: string) => Product | undefined) {
+export function linePrice(
+  b: Pick<BagLine, "slug" | "blouse" | "stitching" | "giftWrap">,
+  live: Record<string, { price: number }> | null | undefined,
+  find: (slug: string) => Product | undefined,
+) {
   const p = find(b.slug);
   if (!p) return 0;
-  return (live?.[b.slug]?.price ?? p.price) + (b.stitching ? STITCHING_PRICE : 0) + (b.giftWrap ? GIFT_WRAP_PRICE : 0);
+  const stitch = b.stitching && (b.blouse ?? "with") === "with";
+  return (live?.[b.slug]?.price ?? p.price) + (stitch ? STITCHING_PRICE : 0) + (b.giftWrap ? GIFT_WRAP_PRICE : 0);
 }
 
 /** The bag: an ivory side room with the pieces laid out, the total, and the way to free shipping. */
@@ -21,6 +27,7 @@ export default function BagDrawer() {
   const { bag, bagOpen, setBagOpen, removeFromBag, setQty } = useShop();
   const live = useLiveCatalogue();
   const find = useProductLookup();
+
   useEffect(() => {
     const l = getLenis();
     if (bagOpen) l?.stop();
@@ -30,17 +37,20 @@ export default function BagDrawer() {
     return () => window.removeEventListener("keydown", onKey);
   }, [bagOpen, setBagOpen]);
 
-  // pieces from an older catalogue are quietly left out
   const lines = bag.filter((b) => find(b.slug));
   const subtotal = lines.reduce((s, b) => s + linePrice(b, live, find) * b.qty, 0);
-  const shipping = subtotal === 0 || subtotal >= SHIPPING.freeAbove ? 0 : SHIPPING.flat;
+  const shipping = shippingFor(subtotal);
   const toFree = Math.max(0, SHIPPING.freeAbove - subtotal);
 
   return (
     <div className={`fixed inset-0 z-[88] ${bagOpen ? "" : "pointer-events-none"}`} aria-hidden={!bagOpen}>
-      <div onClick={() => setBagOpen(false)} className={`absolute inset-0 bg-noir/55 backdrop-blur-[3px] transition-opacity duration-500 ${bagOpen ? "opacity-100" : "opacity-0"}`} />
+      <div
+        onClick={() => setBagOpen(false)}
+        className={`absolute inset-0 bg-noir/55 backdrop-blur-[3px] transition-opacity duration-500 ${bagOpen ? "opacity-100" : "opacity-0"}`}
+      />
       <aside
         role="dialog"
+        aria-modal="true"
         aria-label={t("nav.bag")}
         className={`absolute inset-y-0 right-0 flex w-full max-w-[28rem] flex-col hb-paper text-ink transition-[translate,box-shadow] duration-700 ease-[var(--ease-silk)] ${bagOpen ? "translate-x-0 shadow-[-30px_0_80px_rgba(0,0,0,0.35)]" : "translate-x-full"}`}
       >
@@ -79,31 +89,33 @@ export default function BagDrawer() {
           )}
           {lines.map((b) => {
             const p = find(b.slug)!;
+            const key = lineKey(b);
+            const blouse = b.blouse ?? "with";
             return (
-              <div key={b.slug} className="flex gap-5">
+              <div key={key} className="flex gap-5">
                 <PieceImage p={p} className="aspect-[4/5] w-[5.5rem] shrink-0 bg-mist" />
                 <div className="flex flex-1 flex-col">
                   <div className="flex items-start justify-between gap-3">
                     <Link href={`/product/${p.slug}`} onClick={() => setBagOpen(false)} className="font-serif text-xl leading-tight hover:text-maroon">
                       {p.name}
                     </Link>
-                    <button onClick={() => removeFromBag(b.slug)} className="text-ink/35 transition hover:text-ruby" aria-label={`Remove ${p.name}`}>
+                    <button onClick={() => removeFromBag(key)} className="text-ink/35 transition hover:text-ruby" aria-label={`Remove ${p.name}`}>
                       ×
                     </button>
                   </div>
                   <span className="mt-1 text-[0.6rem] uppercase tracking-[0.25em] text-ink/45">{kindLine(p)}</span>
                   <span className="mt-1 text-[0.72rem] text-ink/55">
-                    {b.size ? `${t("product.size")} ${b.size}` : b.blouse === "with" ? t("product.withBlouse") : t("product.withoutBlouse")}
-                    {b.stitching && ` · ${t("product.stitching")}`}
+                    {b.size ? `${t("product.size")} ${b.size}` : blouse === "with" ? t("product.withBlouse") : t("product.withoutBlouse")}
+                    {b.stitching && blouse === "with" && ` · ${t("product.stitching")}`}
                     {b.giftWrap && ` · ${t("product.gift")}`}
                   </span>
                   <div className="mt-auto flex items-center justify-between pt-3">
                     <div className="flex items-center gap-4 text-sm">
-                      <button onClick={() => setQty(b.slug, b.qty - 1)} className="text-ink/50 hover:text-ink" aria-label="Decrease">
+                      <button onClick={() => setQty(key, b.qty - 1)} className="text-ink/50 hover:text-ink" aria-label="Decrease">
                         −
                       </button>
                       {b.qty}
-                      <button onClick={() => setQty(b.slug, b.qty + 1)} className="text-ink/50 hover:text-ink" aria-label="Increase">
+                      <button onClick={() => setQty(key, b.qty + 1)} className="text-ink/50 hover:text-ink" aria-label="Increase">
                         +
                       </button>
                     </div>
@@ -133,6 +145,7 @@ export default function BagDrawer() {
             href="/checkout"
             onClick={() => setBagOpen(false)}
             aria-disabled={!lines.length}
+            tabIndex={!lines.length ? -1 : undefined}
             className={`mt-4 block w-full bg-noir py-4 text-center text-[0.7rem] uppercase tracking-[0.4em] text-ivory transition hover:bg-emerald ${lines.length ? "" : "pointer-events-none opacity-35"}`}
           >
             Checkout

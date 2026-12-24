@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import Media from "@/frontend/components/media/Media";
+import { assetFile } from "@/shared/assets";
 import { Crest } from "@/frontend/components/brand/Logo";
 import { LANGS, useLang, useT } from "@/frontend/i18n";
 import { SITE, whatsappLink } from "@/shared/site";
@@ -45,10 +46,17 @@ export default function Footer() {
   const [sent, setSent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const o4 = assetFile("O4");
   return (
     <footer className="relative overflow-hidden bg-noir text-ivory" data-tone="dark">
       <div className="absolute inset-0 opacity-30">
-        <Media id="O4" className="absolute inset-0" align="bottom-right" />
+        {o4?.poster ? (
+          // Use the lightweight poster image in the footer instead of downloading a 13 MB looping video on every page
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={o4.poster} alt="" aria-hidden className="h-full w-full object-cover" loading="lazy" decoding="async" />
+        ) : (
+          <Media id="O4" className="absolute inset-0" align="bottom-right" />
+        )}
       </div>
       <div className="absolute inset-0 bg-[linear-gradient(180deg,rgba(11,9,7,0.92),rgba(11,9,7,0.7)_45%,rgba(11,9,7,0.95))]" />
 

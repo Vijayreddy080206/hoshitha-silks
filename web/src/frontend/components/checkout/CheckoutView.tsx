@@ -7,7 +7,7 @@ import SignIn from "@/frontend/components/account/SignIn";
 import { AddressForm, MeasurementForm, type AddressRow, type MeasurementRow } from "@/frontend/components/account/Forms";
 import { Button, Notice } from "@/frontend/components/ui/Form";
 import { useSession } from "@/frontend/auth-client";
-import { useShop } from "@/frontend/state/shop";
+import { useShop, lineKey } from "@/frontend/state/shop";
 import { useLiveCatalogue, useProductLookup } from "@/frontend/state/live";
 import { isSaree } from "@/shared/catalog";
 import { lineExtras, shippingFor, SHIPPING } from "@/shared/pricing";
@@ -17,7 +17,7 @@ import { getCheckoutBook } from "@/backend/actions/account";
 import { placeOrder } from "@/backend/actions/orders";
 import PieceImage from "@/frontend/components/product/PieceImage";
 
-type Book = { viewer: { name: string; phone: string | null; email: string | null }; addresses: AddressRow[]; measurements: MeasurementRow[] };
+type Book = { viewer: { name: string; phone: string | null; phoneVerified?: boolean; email: string | null }; addresses: AddressRow[]; measurements: MeasurementRow[] };
 const inr = (n: number) => `₹${n.toLocaleString("en-IN")}`;
 
 /** The checkout: where to, the blouse measurements (only if stitching), how to pay — and the bag, priced live. */
@@ -53,6 +53,7 @@ export default function CheckoutView() {
   const loadBook = async (pick?: { address?: string; measure?: string }) => {
     const r = await getCheckoutBook();
     if (r.ok) applyBook(r.data as Book, pick);
+    else setError(r.error);
   };
 
   const signedIn = !!session?.user;
@@ -73,24 +74,33 @@ export default function CheckoutView() {
         .map(({ b, p }) => {
           const l = live?.[b.slug];
           const price = l?.price ?? p!.price;
-          const extra = lineExtras(b);
-          return { ...b, p: p!, price, extra, soldOut: l ? !l.active || l.stock < b.qty : false, left: l?.stock };
+          const stitch = b.stitching && (b.blouse ?? "with") === "with";
+          const extra = lineExtras({ stitching: stitch, giftWrap: b.giftWrap });
+          return { ...b, stitching: stitch, p: p!, price, extra, soldOut: l ? !l.active || l.stock < b.qty : false, left: l?.stock };
         }),
     [bag, live, find],
   );
   const subtotal = lines.reduce((s, l) => s + (l.price + l.extra) * l.qty, 0);
   const shipping = shippingFor(subtotal);
   const total = subtotal + shipping;
-  const needsMeasure = lines.some((l) => l.stitching);
+  const needsMeasure = lines.some((l) => l.stitching && (l.blouse ?? "with") === "with");
   const blocked = lines.some((l) => l.soldOut);
 
   const submit = async () => {
     setError(null);
     if (!addressId) return setError("Please choose where to deliver.");
     if (needsMeasure && !measurementId) return setError("Please choose your blouse measurements for stitching.");
+    const validLines = lines.map((l) => ({
+      slug: l.slug,
+      qty: l.qty,
+      blouse: l.blouse,
+      stitching: l.stitching,
+      size: l.size,
+      giftWrap: l.giftWrap,
+    }));
     setBusy(true);
     key.current ??= crypto.randomUUID();
-    const r = await placeOrder({ lines: bag, addressId, measurementId: needsMeasure ? measurementId : null, note: note || null, idempotencyKey: key.current });
+    const r = await placeOrder({ lines: validLines, addressId, measurementId: needsMeasure ? measurementId : null, note: note || null, idempotencyKey: key.current });
     if (!r.ok) {
       setBusy(false);
       return setError(r.error);
@@ -234,7 +244,7 @@ export default function CheckoutView() {
             <p className="text-[0.62rem] uppercase tracking-[0.35em] text-gold-light">Your bag</p>
             <ul className="mt-6 space-y-5">
               {lines.map((l) => (
-                <li key={l.slug} className="flex gap-4">
+                <li key={lineKey(l)} className="flex gap-4">
                   <span className="relative block h-20 w-16 shrink-0 overflow-hidden bg-[#e7e3dc]">
                     <PieceImage p={l.p} className="absolute inset-0" />
                   </span>
@@ -264,6 +274,17 @@ export default function CheckoutView() {
                 <dd className="text-gold-light">{inr(total)}</dd>
               </div>
             </dl>
+            {book && book.viewer.phoneVerified === false && (
+              <div className="mt-6">
+                <Notice kind="info">
+                  Please verify your mobile number in{" "}
+                  <Link href="/account#profile" className="hb-link text-gold-light">
+                    Profile &amp; security
+                  </Link>{" "}
+                  before placing a cash-on-delivery order.
+                </Notice>
+              </div>
+            )}
             {error && (
               <div className="mt-6">
                 <Notice>{error}</Notice>

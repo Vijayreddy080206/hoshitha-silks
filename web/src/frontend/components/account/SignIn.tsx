@@ -45,6 +45,12 @@ function remember(id: string, password: string, name?: string) {
   } catch {}
 }
 
+function safeNext(next?: string): string | null {
+  if (!next) return null;
+  if (!next.startsWith("/") || next.startsWith("//") || /[\r\n\\]/.test(next)) return null;
+  return next;
+}
+
 export default function SignIn({ tone = "light", next, onDone, heading = true, compact = false }: { tone?: Tone; next?: string; onDone?: () => void; heading?: boolean; compact?: boolean }) {
   const [mode, setMode] = useState<Mode>("phone");
   const dark = tone === "dark";
@@ -52,7 +58,8 @@ export default function SignIn({ tone = "light", next, onDone, heading = true, c
 
   const done = () => {
     onDone?.();
-    if (next) router.push(next);
+    const target = safeNext(next);
+    if (target) router.push(target);
     router.refresh();
   };
 
@@ -102,6 +109,7 @@ function PhoneFlow({ tone, onDone }: { tone: Tone; onDone: () => void }) {
   const [devCode, setDevCode] = useState<string | null>(null);
   const codeRef = useRef<HTMLInputElement>(null);
   const webOtp = useRef<AbortController | null>(null);
+  const verifyingRef = useRef(false);
 
   useEffect(() => {
     if (wait <= 0) return;
@@ -151,11 +159,13 @@ function PhoneFlow({ tone, onDone }: { tone: Tone; onDone: () => void }) {
   };
 
   const verify = async (c = code, p = phone) => {
-    if (!p) return;
+    if (!p || verifyingRef.current) return;
     if (!/^\d{6}$/.test(c)) return setError("The code has 6 digits.");
+    verifyingRef.current = true;
     setBusy(true);
     setError(null);
     const { data, error: err } = await authClient.phoneNumber.verify({ phoneNumber: p, code: c });
+    verifyingRef.current = false;
     setBusy(false);
     if (err) return setError(say(err, "We could not check that code. Please try again."));
     webOtp.current?.abort();
@@ -286,8 +296,9 @@ function EmailFlow({ tone, onDone }: { tone: Tone; onDone: () => void }) {
     setBusy(true);
     setError(null);
     if (mode === "forgot") {
-      await authClient.requestPasswordReset({ email, redirectTo: "/account/reset-password" });
+      const res = await authClient.requestPasswordReset({ email, redirectTo: "/account/reset-password" });
       setBusy(false);
+      if (res.error?.status === 429) return setError("Too many tries — please wait a minute and try again.");
       setSent(true); // the same answer whether or not the email has an account
       return;
     }

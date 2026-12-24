@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import PieceImage from "@/frontend/components/product/PieceImage";
 import ProductEditor from "./ProductEditor";
 import { Button, Field, Notice } from "@/frontend/components/ui/Form";
@@ -10,7 +10,7 @@ import { formatIndianMobile } from "@/shared/phone";
 import { IN_PROGRESS, NEXT_STATUS, ORDER_STATUSES, STATUS_LABEL, longDate, rupeesFromPaise, shortDateTime, type OrderStatus } from "@/shared/orders";
 import { MEASURES } from "@/shared/india";
 import { getOrder } from "@/backend/actions/account";
-import { adminAudit, adminCustomers, adminDeleteProduct, adminOrders, adminOverview, adminProducts, adminRestoreProduct, adminSetStatus, adminUpdateProduct } from "@/backend/actions/admin";
+import { adminAudit, adminCustomers, adminDeleteProduct, adminExportOrdersCsv, adminOrders, adminOverview, adminProducts, adminRestoreProduct, adminSetStatus, adminUpdateProduct } from "@/backend/actions/admin";
 import { refreshCatalogue } from "@/frontend/state/live";
 
 /**
@@ -54,22 +54,50 @@ export function Overview() {
   if (error) return <Notice>{error}</Notice>;
   if (!d) return <p className="text-ivory/50">Loading…</p>;
   const waitingTotal = Object.values(d.waiting).reduce((a, b) => a + b, 0);
+  const needsAttention = (d.notifications?.retrying ?? 0) + (d.notifications?.exhausted ?? 0);
+  const waitingLabel = (s: OrderStatus) =>
+    s === "placed"
+      ? "New — call to confirm"
+      : s === "confirmed"
+        ? "Confirmed — to pack"
+        : s === "packed"
+          ? "Packed — to ship"
+          : s === "shipped"
+            ? "Shipped — in transit"
+            : "Out for delivery";
   return (
     <div className="space-y-14">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <p className="text-[0.65rem] uppercase tracking-[0.28em] text-ivory/45">
+          Net revenue excludes cancelled &amp; returned orders · Calendar periods in IST ({d.timezone})
+        </p>
+        {needsAttention > 0 && (
+          <p className="border border-rose-300/40 px-3 py-1 text-[0.65rem] uppercase tracking-[0.2em] text-rose-200">
+            Notifications: {d.notifications.retrying} retrying · {d.notifications.exhausted} exhausted
+          </p>
+        )}
+      </div>
       <div className="grid gap-4 sm:grid-cols-3">
         {(
           [
-            ["Today", d.today],
-            ["Last 7 days", d.week],
-            ["Last 30 days", d.month],
+            ["Today (IST)", d.today],
+            ["This week (Mon–Sun)", d.week],
+            ["This month", d.month],
           ] as const
         ).map(([k, v]) => (
           <div key={k} className="border border-ivory/10 bg-black/20 p-6">
             <p className="text-[0.6rem] uppercase tracking-[0.3em] text-ivory/50">{k}</p>
-            <p className="font-royal mt-3 text-4xl italic text-gold-light">{inr(v.revenue)}</p>
+            <p className="font-royal mt-3 text-4xl italic text-gold-light">{inr(v.netRevenue)}</p>
             <p className="mt-1 text-sm text-ivory/60">
-              {v.orders} {v.orders === 1 ? "order" : "orders"}
+              {v.orders} {v.orders === 1 ? "order" : "orders"} net · gross {inr(v.grossRevenue)}
             </p>
+            {(v.returnedOrders > 0 || v.cancelledOrders > 0) && (
+              <p className="mt-2 text-[0.72rem] text-ivory/45">
+                {v.returnedOrders > 0 && `${v.returnedOrders} returned (${inr(v.returnsValue)})`}
+                {v.returnedOrders > 0 && v.cancelledOrders > 0 && " · "}
+                {v.cancelledOrders > 0 && `${v.cancelledOrders} cancelled (${inr(v.cancelledValue)})`}
+              </p>
+            )}
           </div>
         ))}
       </div>
@@ -80,7 +108,7 @@ export function Overview() {
             {IN_PROGRESS.map((s) => (
               <li key={s}>
                 <Link href={`/admin/orders?status=${s}`} className="flex items-center justify-between py-4 hover:text-gold-light">
-                  <span>{s === "placed" ? "New — call to confirm" : s === "confirmed" ? "Confirmed — to pack" : s === "packed" ? "Packed — to ship" : "On the way"}</span>
+                  <span>{waitingLabel(s)}</span>
                   <span className="font-royal text-2xl italic">{d.waiting[s] ?? 0}</span>
                 </Link>
               </li>
@@ -158,10 +186,15 @@ export function OrdersAdmin({ initialStatus }: { initialStatus?: string }) {
   const [more, setMore] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const reqId = useRef(0);
 
   const load = useCallback(async () => {
+    const id = ++reqId.current;
     const r = await adminOrders({ status: status || undefined, q: q || undefined, page });
+    if (id !== reqId.current) return;
     if (!r.ok) return setError(r.error);
+    setError(null);
     setRows(r.data.rows as OrderRow[]);
     setMore(r.data.more);
   }, [status, q, page]);
@@ -170,17 +203,37 @@ export function OrdersAdmin({ initialStatus }: { initialStatus?: string }) {
     return () => clearTimeout(id);
   }, [load, q]);
 
+  const exportCsv = async () => {
+    setExporting(true);
+    setError(null);
+    const r = await adminExportOrdersCsv({ status: status || undefined });
+    setExporting(false);
+    if (!r.ok) return setError(r.error);
+    const blob = new Blob([r.data], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `hoshitha-orders${status ? `-${status}` : ""}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div>
-      <div className="flex flex-col gap-5 md:flex-row md:items-end">
-        <Field label="Search" placeholder="Order number, name or phone" value={q} onChange={(e) => (setQ(e.target.value), setPage(0))} className="md:w-80" />
-        <div className="flex flex-wrap gap-2">
-          {["", ...ORDER_STATUSES].map((s) => (
-            <button key={s || "all"} onClick={() => (setStatus(s), setPage(0))} className={`border px-3 py-1.5 text-[0.6rem] uppercase tracking-[0.22em] ${status === s ? "border-gold-light text-gold-light" : "border-ivory/15 text-ivory/55 hover:text-ivory"}`}>
-              {s ? STATUS_LABEL[s as OrderStatus] : "All"}
-            </button>
-          ))}
+      <div className="flex flex-col gap-5 md:flex-row md:items-end md:justify-between">
+        <div className="flex flex-col gap-5 md:flex-row md:items-end">
+          <Field label="Search" placeholder="Order number, name or phone" value={q} onChange={(e) => (setQ(e.target.value), setPage(0))} className="md:w-80" />
+          <div className="flex flex-wrap gap-2">
+            {["", ...ORDER_STATUSES].map((s) => (
+              <button key={s || "all"} onClick={() => (setStatus(s), setPage(0))} className={`border px-3 py-1.5 text-[0.6rem] uppercase tracking-[0.22em] ${status === s ? "border-gold-light text-gold-light" : "border-ivory/15 text-ivory/55 hover:text-ivory"}`}>
+                {s ? STATUS_LABEL[s as OrderStatus] : "All"}
+              </button>
+            ))}
+          </div>
         </div>
+        <Button variant="line" className="shrink-0 px-4 py-2 text-ivory" busy={exporting} onClick={exportCsv}>
+          Export CSV
+        </Button>
       </div>
       {error && (
         <div className="mt-6">
@@ -207,7 +260,11 @@ export function OrdersAdmin({ initialStatus }: { initialStatus?: string }) {
             <QuickSteps
               o={o}
               onMoved={(to) => {
-                setRows((all) => all?.map((x) => (x.number === o.number ? { ...x, status: to } : x)) ?? null);
+                setRows((all) =>
+                  all
+                    ?.map((x) => (x.number === o.number ? { ...x, status: to } : x))
+                    .filter((x) => !status || x.status === status) ?? null,
+                );
               }}
             />
           </li>
@@ -318,7 +375,7 @@ function OrderPanel({ number, onClose, onChanged }: { number: string; onClose: (
               <h3 className="text-[0.6rem] uppercase tracking-[0.3em] text-ivory/50">Pieces</h3>
               <ul className="mt-3 divide-y divide-ivory/10">
                 {o.items.map((it) => {
-                  const opts = [it.options.size && `Size ${it.options.size}`, it.options.blouse && (it.options.blouse === "with" ? "With blouse" : "No blouse"), it.options.stitching && "STITCH", it.options.giftWrap && "Gift wrap"].filter(Boolean);
+                  const opts = [it.options.size && `Size ${it.options.size}`, it.options.blouse && (it.options.blouse === "with" ? "With blouse" : "No blouse"), it.options.stitching && "Blouse stitched", it.options.giftWrap && "Gift wrap"].filter(Boolean);
                   return (
                     <li key={it.id} className="flex gap-4 py-4">
                       <span className="relative block h-16 w-12 shrink-0 overflow-hidden bg-[#e7e3dc]">{it.piece && <PieceImage p={it.piece} className="absolute inset-0" />}</span>
@@ -410,6 +467,7 @@ export function ProductsAdmin() {
   // "new" → the Add form; a slug → editing that piece
   const [editing, setEditing] = useState<string | null>(null);
   const [restoring, setRestoring] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   if (error) return <Notice>{error}</Notice>;
   if (!data) return <p className="text-ivory/50">Loading…</p>;
   const { live: rows, deleted } = data as { live: ProductRow[]; deleted: ProductRow[] };
@@ -432,7 +490,7 @@ export function ProductsAdmin() {
       </p>
       <ul className="mt-3 divide-y divide-ivory/10 border-y border-ivory/10">
         {rows.map((p) => (
-          <ProductLine key={p.slug} p={p} onSaved={changed} onEdit={() => setEditing(p.slug)} />
+          <ProductLine key={`${p.slug}-${p.pricePaise}-${p.stock}-${p.active}`} p={p} onSaved={changed} onEdit={() => setEditing(p.slug)} />
         ))}
       </ul>
 
@@ -452,9 +510,11 @@ export function ProductsAdmin() {
                   busy={restoring === p.slug}
                   onClick={async () => {
                     setRestoring(p.slug);
+                    setActionError(null);
                     const r = await adminRestoreProduct(p.slug);
                     setRestoring(null);
                     if (r.ok) changed();
+                    else setActionError(r.error);
                   }}
                 >
                   Restore
@@ -462,6 +522,7 @@ export function ProductsAdmin() {
               </li>
             ))}
           </ul>
+          {actionError && <div className="mt-4"><Notice>{actionError}</Notice></div>}
         </section>
       )}
       {editing && <ProductEditor slug={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} onSaved={changed} />}
@@ -476,15 +537,17 @@ function ProductLine({ p, onSaved, onEdit }: { p: ProductRow; onSaved: () => voi
   const [active, setActive] = useState(p.active);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; t: string } | null>(null);
+
   const dirty = Number(price) !== p.pricePaise / 100 || Number(stock) !== p.stock || active !== p.active;
   return (
     <li className="grid grid-cols-[3rem_1fr] items-center gap-x-5 gap-y-4 py-4 md:grid-cols-[3rem_1fr_8rem_6rem_7rem_7rem]">
       <span className="relative block h-16 w-12 overflow-hidden bg-[#e7e3dc]">
-        {info ? (
-          <PieceImage p={info} className="absolute inset-0" />
-        ) : (
+        {p.thumb ? (
+          // Prefer uploaded thumbnail so edited launch pieces display their new photo
           // eslint-disable-next-line @next/next/no-img-element
-          p.thumb && <img src={p.thumb} alt="" className="absolute inset-0 h-full w-full object-cover" />
+          <img src={p.thumb} alt="" className="absolute inset-0 h-full w-full object-cover" />
+        ) : (
+          info && <PieceImage p={info} className="absolute inset-0" />
         )}
       </span>
       <span>
@@ -556,19 +619,25 @@ export function CustomersAdmin() {
   const [page, setPage] = useState(0);
   const [rows, setRows] = useState<CustomerRow[] | null>(null);
   const [more, setMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const reqId = useRef(0);
   useEffect(() => {
     const id = setTimeout(async () => {
+      const mine = ++reqId.current;
       const r = await adminCustomers({ q: q || undefined, page });
+      if (mine !== reqId.current) return;
       if (r.ok) {
+        setError(null);
         setRows(r.data.rows as CustomerRow[]);
         setMore(r.data.more);
-      }
+      } else setError(r.error);
     }, q ? 300 : 0);
     return () => clearTimeout(id);
   }, [q, page]);
   return (
     <div>
       <Field label="Search" placeholder="Name, email or phone" value={q} onChange={(e) => (setQ(e.target.value), setPage(0))} className="md:w-80" />
+      {error && <div className="mt-6"><Notice>{error}</Notice></div>}
       <ul className="mt-8 divide-y divide-ivory/10 border-y border-ivory/10">
         {rows === null && <li className="py-6 text-ivory/50">Loading…</li>}
         {rows?.map((c) => (
@@ -619,6 +688,11 @@ export function ActivityAdmin() {
         .map((k) => `${k} ${String(b[k])} → ${String(a[k])}`)
         .join(", ") || "saved"}`;
     }
+    if (r.action === "product.add") return `Added piece “${String(d.name ?? r.entityId)}” (${r.entityId}) · ₹${String(d.price ?? "")} · stock ${String(d.stock ?? "")}`;
+    if (r.action === "product.edit") return `Edited piece “${String(d.name ?? r.entityId)}” (${r.entityId}) · ₹${String(d.price ?? "")} · stock ${String(d.stock ?? "")}`;
+    if (r.action === "product.delete") return `Deleted piece “${String(d.name ?? r.entityId)}” (${r.entityId})`;
+    if (r.action === "product.restore") return `Restored piece “${String(d.name ?? r.entityId)}” (${r.entityId})`;
+    if (r.action === "account.deleted") return `Customer account deleted (${r.entityId ?? ""})`;
     if (r.action.startsWith("staff.")) return r.action === "staff.granted" ? "Given staff access (settings list)" : "Staff access removed (settings list)";
     return `${r.action} ${r.entityId ?? ""}`;
   };

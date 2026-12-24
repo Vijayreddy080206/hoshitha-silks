@@ -9,6 +9,7 @@
     "lint": "eslint",
     "media": "node scripts/royal-media.mjs",
     "db:generate": "drizzle-kit generate",
+    "db:migrate": "tsx scripts/migrate.ts",
     "db:studio": "node scripts/db-studio.mjs",
     "test": "vitest run",
     "test:watch": "vitest",

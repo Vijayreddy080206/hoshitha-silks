@@ -36,7 +36,7 @@ export default function Showcase() {
       const target = (hovering.current ? 12 : 46) + boost;
       speed += (target - speed) * Math.min(1, dt * 3);
       const half = el.scrollWidth / 2;
-      x = (x - speed * dt) % half;
+      if (half > 0) x = (x - speed * dt) % half;
       el.style.transform = `translate3d(${x}px,0,0)`;
     };
     gsap.ticker.add(tick);

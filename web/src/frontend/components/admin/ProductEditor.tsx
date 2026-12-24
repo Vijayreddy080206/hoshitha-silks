@@ -76,7 +76,17 @@ export default function ProductEditor({ slug, onClose, onSaved }: { slug?: strin
   const [isLaunch, setIsLaunch] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const previewUrls = useRef<Set<string>>(new Set());
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setD((x) => ({ ...x, [k]: v }));
+
+  // Release object URLs on unmount to avoid leaking memory
+  useEffect(() => {
+    const urls = previewUrls.current;
+    return () => {
+      for (const u of urls) URL.revokeObjectURL(u);
+      urls.clear();
+    };
+  }, []);
 
   // editing: fill the form with the piece as it is
   useEffect(() => {
@@ -116,14 +126,22 @@ export default function ProductEditor({ slug, onClose, onSaved }: { slug?: strin
     return () => window.removeEventListener("keydown", k);
   }, [onClose]);
 
-  /** each photo goes up on its own, side by side; it joins the list the moment it is stored */
+  /** Each photo uploads on its own; enforces the 8-photo limit BEFORE uploading and revokes object URLs. */
   const addFiles = (files: FileList | File[]) => {
     const list = [...files].filter((f) => f.type.startsWith("image/") || /\.(jpe?g|png|webp|heic|avif)$/i.test(f.name));
     if (!list.length) return setError("Those files are not photos. Please choose JPG, PNG or WebP pictures.");
-    setError(null);
-    for (const f of list) {
+    const pendingCount = uploads.filter((u) => !u.error).length;
+    const remaining = Math.max(0, 8 - d.photos.length - pendingCount);
+    if (remaining === 0) return setError("You can add up to 8 photos per piece.");
+    const selected = list.slice(0, remaining);
+    if (list.length > remaining) setError(`Only ${remaining} more photo${remaining === 1 ? "" : "s"} can be added (max 8).`);
+    else setError(null);
+
+    for (const f of selected) {
       const key = `${f.name}-${f.size}-${Math.random()}`;
-      setUploads((u) => [...u, { key, name: f.name, preview: URL.createObjectURL(f) }]);
+      const preview = URL.createObjectURL(f);
+      previewUrls.current.add(preview);
+      setUploads((u) => [...u, { key, name: f.name, preview }]);
       const body = new FormData();
       body.append("photo", f);
       fetch("/api/admin/photos", { method: "POST", body })
@@ -131,6 +149,8 @@ export default function ProductEditor({ slug, onClose, onSaved }: { slug?: strin
           const j = await r.json().catch(() => ({ error: "The upload did not finish." }));
           if (!r.ok) throw new Error(j.error ?? "The upload did not finish.");
           setD((x) => ({ ...x, photos: [...x.photos, j as Photo].slice(0, 8) }));
+          URL.revokeObjectURL(preview);
+          previewUrls.current.delete(preview);
           setUploads((u) => u.filter((x) => x.key !== key));
         })
         .catch((e: Error) => setUploads((u) => u.map((x) => (x.key === key ? { ...x, error: e.message } : x))));
@@ -205,6 +225,9 @@ export default function ProductEditor({ slug, onClose, onSaved }: { slug?: strin
                   variant="line"
                   className="text-ivory"
                   onClick={() => {
+                    for (const u of previewUrls.current) URL.revokeObjectURL(u);
+                    previewUrls.current.clear();
+                    setUploads([]);
                     setD(EMPTY);
                     setSaved(null);
                   }}
@@ -304,7 +327,15 @@ export default function ProductEditor({ slug, onClose, onSaved }: { slug?: strin
                         {u.error ? (
                           <span>
                             <span className="block text-[#f2a7ae]">{u.error}</span>
-                            <button type="button" onClick={() => setUploads((x) => x.filter((y) => y.key !== u.key))} className="mt-2 underline">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                URL.revokeObjectURL(u.preview);
+                                previewUrls.current.delete(u.preview);
+                                setUploads((x) => x.filter((y) => y.key !== u.key));
+                              }}
+                              className="mt-2 underline"
+                            >
                               Dismiss
                             </button>
                           </span>

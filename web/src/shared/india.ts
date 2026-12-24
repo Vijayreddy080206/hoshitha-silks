@@ -41,6 +41,34 @@ export const INDIAN_STATES = [
 /** The first digit of an Indian PIN code names its region — enough to catch an obvious mistype. */
 export const isPincode = (s: string) => /^[1-9][0-9]{5}$/.test(s);
 
+/** Postal zone estimates for honest PIN code feedback (not a live courier API check). */
+const PIN_ZONES: Record<string, string> = {
+  "1": "Delhi / North India",
+  "2": "Uttar Pradesh / Uttarakhand",
+  "3": "Rajasthan / Gujarat",
+  "4": "Maharashtra / Goa / MP",
+  "5": "Andhra Pradesh / Telangana / Karnataka",
+  "6": "Tamil Nadu / Kerala / Puducherry",
+  "7": "East & North-East India",
+  "8": "Bihar / Jharkhand",
+  "9": "Army Postal Service",
+};
+
+export function describePincodeServiceability(pin: string): { valid: boolean; message: string } {
+  if (pin.length < 6) return { valid: false, message: "" };
+  if (!isPincode(pin)) {
+    return { valid: false, message: "Enter a valid 6-digit Indian PIN code (cannot start with 0)." };
+  }
+  const zone = PIN_ZONES[pin[0]];
+  if (pin[0] === "9") {
+    return { valid: false, message: "APS PIN codes — please confirm delivery with us on WhatsApp." };
+  }
+  return {
+    valid: true,
+    message: `Estimated ${zone ? `(${zone}) ` : ""}4–7 days · exact courier availability confirmed at call`,
+  };
+}
+
 /** Blouse measurements, in inches, in the order a tailor takes them. */
 export const MEASURES = [
   { key: "bust", label: "Bust", hint: "Around the fullest part" },
