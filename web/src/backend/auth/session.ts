@@ -1,21 +1,23 @@
 import "server-only";
 import { cache } from "react";
 import { headers } from "next/headers";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull, ne, or } from "drizzle-orm";
 import { auth } from "@/backend/auth/auth";
-import { getDb } from "@/database";
+import { getDb, type DB } from "@/database";
 import { auditLog, user as userTable } from "@/database/schema";
 import { normalizeIndianMobile } from "@/shared/phone";
 import { AuthError } from "@/backend/result";
 
 /**
  * Who is asking — the one place the server reads the session (the Data Access Layer).
+ *
  * Staff are named in .env.local:  STAFF_PHONES=+9198…,+9197…   STAFF_EMAILS=owner@…
- * Their role follows that list on every request, so adding or removing a person there
- * is all it takes; nobody can promote themselves from the browser.
+ * IMPORTANT: An identity only grants staff access once it is VERIFIED (emailVerified === true
+ * or phoneNumberVerified === true), preventing an attacker from claiming an unregistered staff
+ * email via sign-up or email linking.
  */
-function staffList() {
-  const raw = `${process.env.STAFF_PHONES ?? ""},${process.env.STAFF_EMAILS ?? ""}`;
+export function parseStaffList(phonesRaw = process.env.STAFF_PHONES ?? "", emailsRaw = process.env.STAFF_EMAILS ?? "") {
+  const raw = `${phonesRaw},${emailsRaw}`;
   return new Set(
     raw
       .split(",")
@@ -25,27 +27,70 @@ function staffList() {
   );
 }
 
-export type Viewer = { id: string; name: string; email: string; phone: string | null; role: string; isStaff: boolean };
+export type Viewer = {
+  id: string;
+  name: string;
+  email: string;
+  emailVerified: boolean;
+  phone: string | null;
+  phoneVerified: boolean;
+  role: string;
+  isStaff: boolean;
+};
+
+/** Pure authorization evaluator — exported so tests can exercise every branch directly. */
+export async function resolveViewerFromDb(db: DB, userId: string, staff = parseStaffList()): Promise<Viewer | null> {
+  const [row] = await db.select().from(userTable).where(eq(userTable.id, userId)).limit(1);
+  if (!row) return null;
+
+  // Respect temporary ban expiration
+  const isBanned = Boolean(row.banned && (!row.banExpires || row.banExpires > new Date()));
+  if (isBanned) return null;
+
+  const emailVerified = Boolean(row.emailVerified);
+  const phoneVerified = Boolean(row.phoneNumberVerified);
+  const isStaff =
+    (emailVerified && staff.has(row.email.toLowerCase())) ||
+    (phoneVerified && !!row.phoneNumber && staff.has(row.phoneNumber));
+
+  const role = isStaff ? "admin" : row.role === "admin" ? "customer" : (row.role ?? "customer");
+  if (role !== row.role) {
+    // Conditional update so concurrent requests log the transition exactly once
+    const updated = await db
+      .update(userTable)
+      .set({ role })
+      .where(and(eq(userTable.id, row.id), or(ne(userTable.role, role), isNull(userTable.role))))
+      .returning({ id: userTable.id });
+    if (updated.length > 0) {
+      await db.insert(auditLog).values({
+        actorId: null,
+        action: isStaff ? "staff.granted" : "staff.removed",
+        entity: "user",
+        entityId: row.id,
+        data: { via: "STAFF list in settings" },
+      });
+    }
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    emailVerified,
+    phone: row.phoneNumber,
+    phoneVerified,
+    role,
+    isStaff,
+  };
+}
 
 /** The signed-in customer, read fresh from the database (once per request), or null. */
 export const getViewer = cache(async (): Promise<Viewer | null> => {
-  // read the request first: while a page is being pre-built there is no request, rendering
-  // pauses here, and the database is never touched at build time
   const h = await headers();
   const db = await getDb();
-  const s = await auth.api.getSession({ headers: h });
+  const s = await auth.api.getSession({ headers: h, query: { disableCookieCache: true } });
   if (!s) return null;
-  const [row] = await db.select().from(userTable).where(eq(userTable.id, s.user.id)).limit(1);
-  if (!row || row.banned) return null;
-
-  const staff = staffList();
-  const isStaff = staff.has(row.email.toLowerCase()) || (!!row.phoneNumber && staff.has(row.phoneNumber));
-  const role = isStaff ? "admin" : row.role === "admin" ? "customer" : (row.role ?? "customer");
-  if (role !== row.role) {
-    await db.update(userTable).set({ role }).where(eq(userTable.id, row.id));
-    await db.insert(auditLog).values({ actorId: null, action: isStaff ? "staff.granted" : "staff.removed", entity: "user", entityId: row.id, data: { via: "STAFF list in settings" } });
-  }
-  return { id: row.id, name: row.name, email: row.email, phone: row.phoneNumber, role, isStaff };
+  if ((s.session as { impersonatedBy?: string | null }).impersonatedBy) return null;
+  return resolveViewerFromDb(db, s.user.id);
 });
 
 export async function requireViewer(): Promise<Viewer> {

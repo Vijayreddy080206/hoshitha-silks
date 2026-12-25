@@ -1,36 +1,60 @@
 import "server-only";
 import { betterAuth } from "better-auth";
+import { APIError } from "better-auth/api";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { nextCookies } from "better-auth/next-js";
-import { admin, phoneNumber } from "better-auth/plugins";
-import { lazyDb } from "@/database";
+import { phoneNumber } from "better-auth/plugins";
+import { getDb, lazyDb } from "@/database";
 import { account, rateLimit, session, user, verification } from "@/database/schema";
 import { sendEmail, sendOtpSms } from "@/backend/messaging/messaging";
+import { trustedIpHeaderName } from "@/backend/ip";
+import { allowDb } from "@/backend/rate-limit";
 import { isIndianMobile, phoneEmail } from "@/shared/phone";
 
 const DAY = 60 * 60 * 24;
 const tidyName = (n: string | null | undefined) => (n ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
-const baseURL = process.env.BETTER_AUTH_URL ?? "http://localhost:3000";
+
+const isProdBuild = process.env.NEXT_PHASE === "phase-production-build";
+const isProd = process.env.NODE_ENV === "production" && !isProdBuild;
+
+function resolveBaseUrl() {
+  const url = process.env.BETTER_AUTH_URL ?? (isProd ? "" : "http://localhost:3000");
+  if (isProd) {
+    if (!url || !url.startsWith("https://")) {
+      throw new Error("BETTER_AUTH_URL must be set to an https:// URL in production.");
+    }
+  }
+  return url || "http://localhost:3000";
+}
+
+function resolveSecret() {
+  const secret = process.env.BETTER_AUTH_SECRET;
+  if (isProd && (!secret || secret.length < 32)) {
+    throw new Error("BETTER_AUTH_SECRET must be set to at least 32 characters in production.");
+  }
+  return secret;
+}
+
+const baseURL = resolveBaseUrl();
+const ipHeader = trustedIpHeaderName();
 
 /**
  * Sign-in for Hoshitha.
  *
- *  - Phone + one-time code (SMS). The first code for a new number creates the account, so
- *    there is no separate "sign up" for phone customers. A verified phone also makes cash
- *    on delivery safe: every COD order comes from a number that answered.
- *  - Email + password, for customers who prefer it. Passwords are hashed (scrypt), 8–128
- *    characters; forgotten passwords are reset by a one-hour link.
- *  - Staying signed in: a session lasts 60 days and renews itself (once a day) whenever the
- *    customer comes back, so a regular never sees the sign-in page again. The cookie is
- *    httpOnly, SameSite=Lax and Secure in production.
- *  - Every sign-in route is rate-limited in the database (codes: 3 a minute per number/IP).
- *  - Staff: people named in STAFF_PHONES / STAFF_EMAILS (.env.local) get the `admin` role on
- *    their next visit, which opens the back office at /admin (see backend/auth/session.ts).
+ *  - Phone + one-time code (SMS). The first code for a new number creates the account.
+ *    Per-phone cooldown is enforced in PostgreSQL so rotating IPs cannot pump SMS.
+ *  - Email + password (scrypt, 8–128 characters; forgotten passwords reset by 1-hour link).
+ *  - Staying signed in: 60-day rolling sessions with `cookieCache` disabled so sign-outs,
+ *    password resets and bans revoke access immediately.
+ *  - Rate limiting: DB-backed per route, trusting only an explicitly configured proxy IP header.
+ *  - Staff access: managed exclusively by `backend/auth/session.ts` from verified identities
+ *    matching `STAFF_PHONES` / `STAFF_EMAILS` — Better Auth's `admin()` HTTP plugin is NOT
+ *    mounted so `/api/auth/admin/*` cannot bypass the staff list or audit log.
  */
 export const auth = betterAuth({
   appName: "Hoshitha Boutique",
   baseURL,
-  secret: process.env.BETTER_AUTH_SECRET,
+  secret: resolveSecret(),
   trustedOrigins: [baseURL],
   database: drizzleAdapter(lazyDb(), { provider: "pg", schema: { user, session, account, verification, rateLimit } }),
 
@@ -42,14 +66,24 @@ export const auth = betterAuth({
     resetPasswordTokenExpiresIn: 60 * 60,
     revokeSessionsOnPasswordReset: true,
     sendResetPassword: async ({ user: u, url }) => {
-      await sendEmail(u.email, "Reset your Hoshitha password", `Namaste ${u.name},\n\nUse this link within an hour to choose a new password:\n${url}\n\nIf you did not ask for this, you can ignore this email.`, url);
+      await sendEmail(
+        u.email,
+        "Reset your Hoshitha password",
+        `Namaste ${u.name},\n\nUse this link within an hour to choose a new password:\n${url}\n\nIf you did not ask for this, you can ignore this email.`,
+        url,
+      );
     },
   },
   emailVerification: {
     sendOnSignUp: true,
     autoSignInAfterVerification: true,
     sendVerificationEmail: async ({ user: u, url }) => {
-      await sendEmail(u.email, "Confirm your email for Hoshitha", `Namaste ${u.name},\n\nPlease confirm this is your email:\n${url}`, url);
+      await sendEmail(
+        u.email,
+        "Confirm your email for Hoshitha",
+        `Namaste ${u.name},\n\nPlease confirm this is your email:\n${url}`,
+        url,
+      );
     },
   },
 
@@ -57,7 +91,8 @@ export const auth = betterAuth({
     expiresIn: 60 * DAY,
     updateAge: DAY,
     freshAge: DAY,
-    cookieCache: { enabled: true, maxAge: 5 * 60 },
+    // disabled so revoked sessions (password reset, sign-out everywhere, bans) stop working immediately
+    cookieCache: { enabled: false },
   },
 
   rateLimit: {
@@ -74,17 +109,21 @@ export const auth = betterAuth({
     },
   },
 
-  // names are tidied and capped however they arrive (sign-up, profile, phone sign-in)
   databaseHooks: {
     user: {
-      create: { before: async (u) => ({ data: { ...u, name: tidyName(u.name) } }) },
+      create: { before: async (u) => ({ data: { ...u, name: tidyName(u.name), role: "customer" } }) },
       update: { before: async (u) => ({ data: "name" in u && typeof u.name === "string" ? { ...u, name: tidyName(u.name) } : u }) },
     },
   },
 
   advanced: {
     cookiePrefix: "hb",
-    ipAddress: { ipAddressHeaders: ["x-forwarded-for", "x-real-ip"] },
+    useSecureCookies: baseURL.startsWith("https://"),
+    ipAddress: {
+      // Only pass a single-value trusted proxy header to Better Auth (Better Auth parses XFF
+      // left-to-right, which is client-spoofable unless rewritten to a single IP by the proxy).
+      ipAddressHeaders: ipHeader && ipHeader !== "x-forwarded-for" ? [ipHeader] : [],
+    },
   },
 
   plugins: [
@@ -94,6 +133,12 @@ export const auth = betterAuth({
       allowedAttempts: 5,
       phoneNumberValidator: (p) => isIndianMobile(p),
       sendOTP: async ({ phoneNumber: p, code }) => {
+        const db = await getDb();
+        // Per-phone DB-backed cooldown (max 3 OTPs / 10 min) stops distributed SMS pumping
+        const ok = await allowDb(db, `otp-phone:${p}`, 3, 10 * 60_000);
+        if (!ok) {
+          throw new APIError("TOO_MANY_REQUESTS", { message: "Too many codes sent to this number. Please wait a few minutes." });
+        }
         await sendOtpSms(p, code);
       },
       signUpOnVerification: {
@@ -101,7 +146,6 @@ export const auth = betterAuth({
         getTempName: () => "",
       },
     }),
-    admin({ defaultRole: "customer", adminRoles: ["admin"] }),
     nextCookies(),
   ],
 });
