@@ -109,6 +109,7 @@ jobs:
           test "$RST_SUM" = "3850000000"
           test "$BAD" = "0"
           test "$PROD_CNT" -ge 16
+          test "$IDX_CNT" -ge 40
           psql "$SRC_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS hb_restore_ci WITH (FORCE);"
           rm -f /tmp/hoshitha_ci.dump
 

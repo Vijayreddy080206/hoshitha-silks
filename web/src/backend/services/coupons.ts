@@ -1,5 +1,5 @@
 import "server-only";
-import { and, eq, isNull, lt, or, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
 import type { DB } from "@/database";
 import { coupon } from "@/database/schema";
 import { UserError } from "@/backend/result";
@@ -32,12 +32,20 @@ export async function validateCoupon(db: DB, rawCode: string, subtotalPaise: num
   return { coupon: c, discountPaise };
 }
 
-/** Atomically increment coupon usage only if still within `maxUses`. */
+/** Atomically increment coupon usage only if active, unexpired, and still within `maxUses`. */
 export async function redeemCoupon(tx: Parameters<Parameters<DB["transaction"]>[0]>[0], couponId: string) {
+  const now = new Date();
   const rows = await tx
     .update(coupon)
     .set({ usedCount: sql`${coupon.usedCount} + 1` })
-    .where(and(eq(coupon.id, couponId), eq(coupon.active, true), or(isNull(coupon.maxUses), lt(coupon.usedCount, coupon.maxUses))))
+    .where(
+      and(
+        eq(coupon.id, couponId),
+        eq(coupon.active, true),
+        or(isNull(coupon.expiresAt), gt(coupon.expiresAt, now)),
+        or(isNull(coupon.maxUses), lt(coupon.usedCount, coupon.maxUses)),
+      ),
+    )
     .returning({ id: coupon.id });
   if (!rows.length) throw new UserError("That coupon is no longer available.");
 }

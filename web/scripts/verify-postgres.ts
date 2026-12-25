@@ -119,20 +119,25 @@ async function main() {
       const { rows: pRows } = await upPool.query(`SELECT price_paise::text AS price FROM product WHERE slug = 'legacy-silk'`);
       assert(pRows[0]?.price === "5000000000", `Expected bigint value 5000000000, got ${pRows[0]?.price}`);
 
-      // Verify negative price constraint rejected
+      // Verify negative price constraint rejected with SQLSTATE 23514 (check_violation)
       let rejected = false;
       try {
         await upPool.query(`UPDATE "product" SET price_paise = -1 WHERE slug = 'legacy-silk'`);
-      } catch {
+      } catch (err) {
+        const pgErr = err as { code?: string };
+        assert(pgErr.code === "23514", `Expected SQLSTATE 23514 for negative price_paise, got ${pgErr.code}`);
         rejected = true;
       }
       assert(rejected, "Negative price_paise must be rejected by CHECK constraint");
 
-      // Verify new 0005 negative CHECK constraint on order table
+      // Verify new 0005 negative CHECK constraint on order table (SQLSTATE 23514)
       let negOrderRejected = false;
       try {
         await upPool.query(`UPDATE "order" SET subtotal_paise = -1 WHERE number = 'HB-90001'`);
-      } catch {
+      } catch (err) {
+        const pgErr = err as { code?: string; constraint?: string };
+        assert(pgErr.code === "23514", `Expected SQLSTATE 23514 for negative order subtotal_paise, got ${pgErr.code}`);
+        assert(pgErr.constraint === "order_subtotal_chk", `Expected constraint order_subtotal_chk, got ${pgErr.constraint}`);
         negOrderRejected = true;
       }
       assert(negOrderRejected, "Negative order subtotal_paise must be rejected by 0005 CHECK constraint");
@@ -142,12 +147,15 @@ async function main() {
       const { rows: oBig } = await upPool.query(`SELECT total_paise::text AS total FROM "order" WHERE number = 'HB-90001'`);
       assert(oBig[0]?.total === "5000000000", `Expected order bigint 5000000000, got ${oBig[0]?.total}`);
 
-      // Verify webhook_event uniqueness constraint
+      // Verify webhook_event uniqueness constraint (SQLSTATE 23505 unique_violation)
       await upPool.query(`INSERT INTO webhook_event (provider, event_id, event_type, payload) VALUES ('razorpay','evt_pg_1','payment.captured','{}'::jsonb)`);
       let dupWebhookRejected = false;
       try {
         await upPool.query(`INSERT INTO webhook_event (provider, event_id, event_type, payload) VALUES ('razorpay','evt_pg_1','payment.captured','{}'::jsonb)`);
-      } catch {
+      } catch (err) {
+        const pgErr = err as { code?: string; constraint?: string };
+        assert(pgErr.code === "23505", `Expected SQLSTATE 23505 for duplicate webhook_event, got ${pgErr.code}`);
+        assert(pgErr.constraint === "webhook_provider_event_idx", `Expected constraint webhook_provider_event_idx, got ${pgErr.constraint}`);
         dupWebhookRejected = true;
       }
       assert(dupWebhookRejected, "Duplicate webhook_event (provider, event_id) must be rejected");

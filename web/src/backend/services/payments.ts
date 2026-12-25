@@ -162,16 +162,37 @@ export async function processRazorpayWebhookEvent(
         return { duplicate: false, updatedOrderNumber: o.number };
       }
     } else if (params.eventType === "refund.processed") {
+      const refundedAmount = refundEntity?.amount;
+      const currency = refundEntity?.currency ?? "INR";
+      if (typeof refundedAmount !== "number" || !Number.isInteger(refundedAmount) || refundedAmount <= 0 || currency !== "INR") {
+        await tx.insert(auditLog).values({
+          actorId: null,
+          action: "payment.reconciliation_mismatch",
+          entity: "order",
+          entityId: orderNumber,
+          data: { reason: "invalid_refund_amount_or_currency", refundedAmount, currency, eventId: params.eventId },
+        });
+        return { duplicate: false, updatedOrderNumber: null };
+      }
       const [o] = await tx.select().from(order).where(eq(order.number, orderNumber)).limit(1).for("update");
       if (o && o.paymentStatus === "paid") {
-        const refundedAmount = refundEntity?.amount;
-        if (typeof refundedAmount === "number" && refundedAmount < o.totalPaise) {
+        if (refundedAmount < o.totalPaise) {
           await tx.insert(auditLog).values({
             actorId: null,
             action: "payment.partial_refund",
             entity: "order",
             entityId: o.number,
             data: { expectedPaise: o.totalPaise, refundedAmount, eventId: params.eventId },
+          });
+          return { duplicate: false, updatedOrderNumber: null };
+        }
+        if (refundedAmount > o.totalPaise) {
+          await tx.insert(auditLog).values({
+            actorId: null,
+            action: "payment.reconciliation_warning",
+            entity: "order",
+            entityId: o.number,
+            data: { reason: "over_refund", expectedPaise: o.totalPaise, refundedAmount, eventId: params.eventId },
           });
           return { duplicate: false, updatedOrderNumber: null };
         }

@@ -37,16 +37,23 @@ const MIGRATION_LOCK_ID = "7824610935241";
 async function migrateWithLock(pool: Pool, migrationsFolder: string) {
   const client = await pool.connect();
   const db = drizzlePg(client, { schema });
+  let unlocked = true;
   try {
     await db.execute(sql`SELECT pg_advisory_lock(${sql.raw(MIGRATION_LOCK_ID)})`);
+    unlocked = false;
     try {
       await migratePg(db, { migrationsFolder });
       await seedCatalogue(db as unknown as DB);
     } finally {
-      await db.execute(sql`SELECT pg_advisory_unlock(${sql.raw(MIGRATION_LOCK_ID)})`).catch(() => {});
+      try {
+        await db.execute(sql`SELECT pg_advisory_unlock(${sql.raw(MIGRATION_LOCK_ID)})`);
+        unlocked = true;
+      } catch {
+        // Destroy the client on release so a held session lock cannot poison the pool.
+      }
     }
   } finally {
-    client.release();
+    client.release(unlocked ? undefined : true);
   }
 }
 

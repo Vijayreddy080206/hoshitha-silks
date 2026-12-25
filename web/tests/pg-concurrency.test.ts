@@ -2,9 +2,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import * as schema from "@/database/schema";
 import { seedCatalogue } from "@/database/seed";
+import { UserError } from "@/backend/result";
 import { placeOrder, setOrderStatus } from "@/backend/services/orders";
 import { saveProduct } from "@/backend/services/products";
 import { sendWaiting } from "@/backend/services/notifications";
@@ -17,6 +18,9 @@ import type { DB } from "@/database";
  * Skipped automatically during local PGlite runs when `TEST_PG_URL` is unset.
  */
 const PG_URL = process.env.TEST_PG_URL;
+if (PG_URL && /prod|production/i.test(PG_URL)) {
+  throw new Error("Refusing to run destructive PG concurrency tests against a URL that looks like production.");
+}
 
 function stats(durationsMs: number[]) {
   const sorted = [...durationsMs].sort((a, b) => a - b);
@@ -34,7 +38,7 @@ describe.skipIf(!PG_URL)("real PostgreSQL 17 multi-connection concurrency", () =
   let testPool: Pool;
   let db: DB;
   let closing = false;
-  const dbName = `hb_conc_${Date.now()}`;
+  const dbName = `hb_conc_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
   let seq = 0;
 
   async function makeCustomer() {
@@ -153,6 +157,7 @@ describe.skipIf(!PG_URL)("real PostgreSQL 17 multi-connection concurrency", () =
     console.info("[PG17] 20-buyer race (pool=25, stock=3):", stats(times), { won: won.length, lost: lost.length });
     expect(won).toHaveLength(3);
     expect(lost).toHaveLength(17);
+    expect(lost.every((r) => r.status === "rejected" && r.reason instanceof UserError)).toBe(true);
     expect(p.stock).toBe(0);
     expect(rows[0].n).toBe(3);
   });
@@ -223,7 +228,10 @@ describe.skipIf(!PG_URL)("real PostgreSQL 17 multi-connection concurrency", () =
     );
     const [p] = await db.select({ stock: schema.product.stock }).from(schema.product).where(eq(schema.product.slug, "rajmahal-emerald"));
     console.info("[PG17] 5-way concurrent cancel:", { succeeded: outcomes.filter((x) => x.status === "fulfilled").length, finalStock: p.stock });
+    const failed = outcomes.filter((x) => x.status === "rejected");
     expect(outcomes.filter((x) => x.status === "fulfilled")).toHaveLength(1);
+    expect(failed).toHaveLength(4);
+    expect(failed.every((r) => r.status === "rejected" && r.reason instanceof UserError)).toBe(true);
     expect(p.stock).toBe(5);
   });
 
@@ -308,7 +316,5 @@ describe.skipIf(!PG_URL)("real PostgreSQL 17 multi-connection concurrency", () =
     expect(p.stock).toBe(2);
     expect(rows[0].n).toBe(0);
     expect(msgs.rows[0].n).toBe(0);
-    // Keep sql import used
-    expect(await db.execute(sql`select 1`)).toBeTruthy();
   });
 });

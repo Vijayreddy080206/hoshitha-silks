@@ -99,6 +99,36 @@ describe("final backend hardening tests", () => {
     });
     expect(partial.updatedOrderNumber).toBeNull();
 
+    // Missing amount, non-INR currency, and over-refund MUST fail closed (never mark refunded)
+    const missingAmtRef = await processRazorpayWebhookEvent(db, {
+      eventId: "evt_ref_missing_amt",
+      eventType: "refund.processed",
+      payload: { event: "refund.processed", payload: { refund: { entity: { currency: "INR" } }, order: { entity: { receipt: o.number } } } },
+    });
+    expect(missingAmtRef.updatedOrderNumber).toBeNull();
+
+    const nonInrRef = await processRazorpayWebhookEvent(db, {
+      eventId: "evt_ref_usd",
+      eventType: "refund.processed",
+      payload: { event: "refund.processed", payload: { refund: { entity: { amount: o.total, currency: "USD" } }, order: { entity: { receipt: o.number } } } },
+    });
+    expect(nonInrRef.updatedOrderNumber).toBeNull();
+
+    const overRef = await processRazorpayWebhookEvent(db, {
+      eventId: "evt_ref_over",
+      eventType: "refund.processed",
+      payload: { event: "refund.processed", payload: { refund: { entity: { amount: o.total + 100, currency: "INR" } }, order: { entity: { receipt: o.number } } } },
+    });
+    expect(overRef.updatedOrderNumber).toBeNull();
+
+    // Exact full INR refund reconciles cleanly to refunded
+    const fullRef = await processRazorpayWebhookEvent(db, {
+      eventId: "evt_ref_full",
+      eventType: "refund.processed",
+      payload: { event: "refund.processed", payload: { refund: { entity: { amount: o.total, currency: "INR" } }, order: { entity: { receipt: o.number } } } },
+    });
+    expect(fullRef.updatedOrderNumber).toBe(o.number);
+
     // Cancelled order late capture emits reconciliation warning
     const o2 = await placeOrder(db, c.buyer, {
       lines: [{ slug: "durbar-ruby", qty: 1, blouse: "with", giftWrap: false }],
@@ -113,7 +143,9 @@ describe("final backend hardening tests", () => {
     });
     expect(lateCancel.updatedOrderNumber).toBeNull();
     const warnings = await db.select().from(auditLog).where(eq(auditLog.action, "payment.reconciliation_warning"));
-    expect(warnings.length).toBeGreaterThanOrEqual(2);
+    expect(warnings.length).toBeGreaterThanOrEqual(3);
+    const mismatches = await db.select().from(auditLog).where(eq(auditLog.action, "payment.reconciliation_mismatch"));
+    expect(mismatches).toHaveLength(2);
     const partials = await db.select().from(auditLog).where(eq(auditLog.action, "payment.partial_refund"));
     expect(partials).toHaveLength(1);
   });
