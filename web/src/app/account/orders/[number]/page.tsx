@@ -13,6 +13,16 @@ import PieceImage from "@/frontend/components/product/PieceImage";
 
 export const metadata: Metadata = { title: "Your order", robots: { index: false } };
 
+function safeHttps(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function Page({ params, searchParams }: PageProps<"/account/orders/[number]">) {
   return (
     <>
@@ -44,8 +54,8 @@ async function OrderView({ params, searchParams }: { params: Promise<{ number: s
   const status = o.status as OrderStatus;
   const step = JOURNEY.indexOf(status);
   const stopped = status === "cancelled" || status === "returned";
-  // the "thank you" welcome is only for an order just placed and still going ahead
   const placed = sp.placed === "1" && !stopped;
+  const safeTrackingUrl = safeHttps(o.trackingUrl);
 
   return (
     <main className="hb-room hb-room-umber min-h-screen px-5 pb-28 pt-32 md:px-[6vw] md:pt-40" data-tone="dark">
@@ -63,7 +73,6 @@ async function OrderView({ params, searchParams }: { params: Promise<{ number: s
         </p>
       </header>
 
-      {/* the journey of the parcel */}
       {!stopped ? (
         <ol className="mt-14 grid gap-2" style={{ gridTemplateColumns: `repeat(${JOURNEY.length}, minmax(0, 1fr))` }} aria-label="Order progress">
           {JOURNEY.map((s, i) => (
@@ -76,8 +85,8 @@ async function OrderView({ params, searchParams }: { params: Promise<{ number: s
       ) : (
         <p className="mt-14 border-l-2 border-ivory/20 pl-4 text-ivory/70">This order was {status}. {status === "cancelled" ? "Nothing will be charged." : ""}</p>
       )}
-      {o.trackingUrl && (
-        <a href={o.trackingUrl} target="_blank" rel="noreferrer" className="hb-oval mt-8 inline-flex text-gold-light hover:bg-gold-light hover:text-noir">
+      {safeTrackingUrl && (
+        <a href={safeTrackingUrl} target="_blank" rel="noopener noreferrer" className="hb-oval mt-8 inline-flex text-gold-light hover:bg-gold-light hover:text-noir">
           Track the parcel
         </a>
       )}
@@ -142,7 +151,7 @@ async function OrderView({ params, searchParams }: { params: Promise<{ number: s
               ))}
             </ul>
           </div>
-          {o.userId === viewer.id && CUSTOMER_CAN_CANCEL.includes(status) && (
+          {o.isOwner && CUSTOMER_CAN_CANCEL.includes(status) && (
             <div>
               <h2 className="text-[0.62rem] uppercase tracking-[0.35em] text-gold-light">Changed your mind?</h2>
               <p className="mb-5 mt-3 text-sm text-ivory/55">You can cancel until we call to confirm your order.</p>
@@ -151,7 +160,7 @@ async function OrderView({ params, searchParams }: { params: Promise<{ number: s
           )}
           <div>
             <h2 className="text-[0.62rem] uppercase tracking-[0.35em] text-gold-light">Need anything?</h2>
-            <a href={whatsappLink(`Namaste! I have a question about my order ${o.number}.`)} target="_blank" rel="noreferrer" className="hb-link mt-4 inline-block text-ivory">
+            <a href={whatsappLink(`Namaste! I have a question about my order ${o.number}.`)} target="_blank" rel="noopener noreferrer" className="hb-link mt-4 inline-block text-ivory">
               Message us on WhatsApp
             </a>
           </div>

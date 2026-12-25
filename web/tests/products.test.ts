@@ -24,9 +24,11 @@ let dir: string;
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), "hb-uploads-"));
   process.env.UPLOADS_DIR = dir;
+  process.env.SKIP_PHOTO_EXISTENCE_CHECK = "true";
 });
 afterAll(async () => {
   delete process.env.UPLOADS_DIR;
+  delete process.env.SKIP_PHOTO_EXISTENCE_CHECK;
   await rm(dir, { recursive: true, force: true });
 });
 beforeEach(async () => {

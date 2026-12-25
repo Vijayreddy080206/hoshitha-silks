@@ -13,10 +13,12 @@ import { newsletterInput } from "@/backend/validation";
 /**
  * A customer deletes her account. Her sessions, addresses, measurements, bag and wishlist go
  * with it. Past orders stay in the shop's books (as accounting law requires) but are no longer
- * linked to her. Refused while an order is still on its way, so nothing is left without an owner.
+ * linked to her. Locks the user row so a concurrent `placeOrder` cannot slip an in-progress
+ * order through while deletion runs.
  */
 export async function deleteAccount(db: DB, userId: string) {
   await db.transaction(async (tx) => {
+    await tx.select({ id: user.id }).from(user).where(eq(user.id, userId)).for("update");
     const [{ n }] = await tx
       .select({ n: count() })
       .from(order)
@@ -27,10 +29,10 @@ export async function deleteAccount(db: DB, userId: string) {
   });
 }
 
-/** Someone joins the newsletter (the footer form). Joining again simply re-activates the address. */
+/** Someone joins the newsletter (the footer form). Joining again re-activates the address. */
 export async function subscribeToNewsletter(db: DB, input: unknown) {
   const { email, company } = newsletterInput.parse(input);
-  if (company) return; // the hidden field was filled: a bot — say thank you, store nothing
+  if (company) return; // honeypot filled: a bot — silently ignore
   await db
     .insert(newsletterSubscriber)
     .values({ email })

@@ -2,13 +2,12 @@
  * The Hoshitha database (PostgreSQL, via Drizzle ORM).
  *
  * Conventions
- *  - Money is stored as whole paise in integers (₹1 = 100 paise) — never floats.
+ *  - Money is stored as whole paise in BIGINT (₹1 = 100 paise, mode: "number") — never floats
+ *    and safe well beyond ₹2.14 crore.
  *  - Every table has created_at / updated_at with time zone.
  *  - An order keeps a snapshot of what was bought, at what price, sent where — so later
  *    edits to a product or an address never change history.
- *  - Check constraints guard the numbers (no negative stock, no zero-quantity lines).
- *
- * The first four tables belong to the sign-in system (Better Auth) and keep its field names.
+ *  - Check constraints guard the numbers (no negative stock, no negative money, no zero-qty lines).
  */
 import { sql } from "drizzle-orm";
 import {
@@ -50,10 +49,8 @@ export const user = pgTable(
     image: text("image"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
-    // phone sign-in
     phoneNumber: text("phone_number").unique(),
     phoneNumberVerified: boolean("phone_number_verified").default(false),
-    // staff roles and bans
     role: text("role").default("customer"),
     banned: boolean("banned").default(false),
     banReason: text("ban_reason"),
@@ -124,7 +121,6 @@ export const rateLimit = pgTable("rate_limit", {
 
 /* ───────────────────────── the customer ───────────────────────── */
 
-/** Delivery addresses. Orders copy the address they used, so these can be edited or removed freely. */
 export const address = pgTable(
   "address",
   {
@@ -147,13 +143,11 @@ export const address = pgTable(
   },
   (t) => [
     index("address_user_idx").on(t.userId),
-    // at most one default address per customer
     uniqueIndex("address_one_default_idx").on(t.userId).where(sql`${t.isDefault}`),
     check("address_pincode_chk", sql`${t.pincode} ~ '^[1-9][0-9]{5}$'`),
   ],
 );
 
-/** Blouse measurements, in inches, kept once and used for every saree after. */
 export const measurement = pgTable(
   "measurement",
   {
@@ -176,17 +170,16 @@ export const measurement = pgTable(
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [index("measurement_user_idx").on(t.userId), uniqueIndex("measurement_one_default_idx").on(t.userId).where(sql`${t.isDefault}`)],
+  (t) => [
+    index("measurement_user_idx").on(t.userId),
+    uniqueIndex("measurement_one_default_idx").on(t.userId).where(sql`${t.isDefault}`),
+  ],
 );
 
 /* ───────────────────────── the catalogue ───────────────────────── */
 
 export const categoryEnum = pgEnum("category", ["silk", "daily", "lehenga"]);
 
-/**
- * The commercial truth about each piece: its price, how many are left, whether it is on sale.
- * Words and photographs live with the storefront (src/lib/catalog.ts); the slug joins the two.
- */
 export const product = pgTable(
   "product",
   {
@@ -194,15 +187,10 @@ export const product = pgTable(
     slug: text("slug").notNull().unique(),
     name: text("name").notNull(),
     category: categoryEnum("category").notNull(),
-    pricePaise: integer("price_paise").notNull(),
+    pricePaise: bigint("price_paise", { mode: "number" }).notNull(),
     stock: integer("stock").default(0).notNull(),
     active: boolean("active").default(true).notNull(),
     sort: integer("sort").default(0).notNull(),
-    /*
-     * A piece added in the back office carries its own words and photos here. The sixteen
-     * launch pieces keep theirs in src/shared/catalog.ts, so these stay empty for them —
-     * until staff edit one, when its new words (and any new photos) are kept here instead.
-     */
     added: boolean("added").default(false).notNull(),
     weave: text("weave"),
     colour: text("colour"),
@@ -212,7 +200,6 @@ export const product = pgTable(
     details: jsonb("details").$type<string[]>(),
     sizes: jsonb("sizes").$type<string[]>(),
     photos: jsonb("photos").$type<Photo[]>(),
-    /** deleted in the back office: gone from the shop and the product list, kept for old orders (and can be restored) */
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
@@ -227,7 +214,6 @@ export const product = pgTable(
 
 /* ───────────────────────── bag and wishlist ───────────────────────── */
 
-/** The bag, kept on the server for signed-in customers so it follows them to every device. */
 export const cartItem = pgTable(
   "cart_item",
   {
@@ -239,13 +225,15 @@ export const cartItem = pgTable(
       .notNull()
       .references(() => product.id, { onDelete: "cascade" }),
     qty: integer("qty").default(1).notNull(),
-    /** what makes two lines different: blouse, stitching, size, gift wrap */
     options: jsonb("options").$type<LineOptions>().default({}).notNull(),
     optionsKey: text("options_key").default("").notNull(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [uniqueIndex("cart_item_line_idx").on(t.userId, t.productId, t.optionsKey), check("cart_item_qty_chk", sql`${t.qty} between 1 and 10`)],
+  (t) => [
+    uniqueIndex("cart_item_line_idx").on(t.userId, t.productId, t.optionsKey),
+    check("cart_item_qty_chk", sql`${t.qty} between 1 and 10`),
+  ],
 );
 
 export const wishlistItem = pgTable(
@@ -268,7 +256,6 @@ export const orderStatusEnum = pgEnum("order_status", ORDER_STATUSES);
 export const paymentMethodEnum = pgEnum("payment_method", ["cod", "online"]);
 export const paymentStatusEnum = pgEnum("payment_status", ["pending", "paid", "refunded", "failed"]);
 
-/** HB-10001, HB-10002 … — short, speakable order numbers for the phone and WhatsApp */
 export const orderNumberSeq = pgSequence("order_number_seq", { startWith: 10001 });
 
 export type LineOptions = { blouse?: "with" | "without"; stitching?: boolean; size?: string; giftWrap?: boolean };
@@ -284,15 +271,14 @@ export const order = pgTable(
     status: orderStatusEnum("status").default("placed").notNull(),
     paymentMethod: paymentMethodEnum("payment_method").default("cod").notNull(),
     paymentStatus: paymentStatusEnum("payment_status").default("pending").notNull(),
-    subtotalPaise: integer("subtotal_paise").notNull(),
-    extrasPaise: integer("extras_paise").default(0).notNull(),
-    shippingPaise: integer("shipping_paise").default(0).notNull(),
-    totalPaise: integer("total_paise").notNull(),
+    subtotalPaise: bigint("subtotal_paise", { mode: "number" }).notNull(),
+    extrasPaise: bigint("extras_paise", { mode: "number" }).default(0).notNull(),
+    shippingPaise: bigint("shipping_paise", { mode: "number" }).default(0).notNull(),
+    totalPaise: bigint("total_paise", { mode: "number" }).notNull(),
     contactEmail: text("contact_email"),
     contactPhone: text("contact_phone").notNull(),
     shipTo: jsonb("ship_to").$type<AddressSnapshot>().notNull(),
     note: text("note"),
-    /** the same checkout sent twice (a double tap, a flaky connection) makes one order, not two */
     idempotencyKey: text("idempotency_key").notNull(),
     trackingUrl: text("tracking_url"),
     createdAt: createdAt(),
@@ -301,7 +287,12 @@ export const order = pgTable(
   (t) => [
     index("order_user_idx").on(t.userId, t.createdAt),
     index("order_status_idx").on(t.status, t.createdAt),
+    index("order_created_idx").on(t.createdAt),
     uniqueIndex("order_idempotency_idx").on(t.userId, t.idempotencyKey),
+    check("order_subtotal_chk", sql`${t.subtotalPaise} >= 0`),
+    check("order_extras_chk", sql`${t.extrasPaise} >= 0`),
+    check("order_shipping_chk", sql`${t.shippingPaise} >= 0`),
+    check("order_total_nonneg_chk", sql`${t.totalPaise} >= 0`),
     check("order_total_chk", sql`${t.totalPaise} = ${t.subtotalPaise} + ${t.extrasPaise} + ${t.shippingPaise}`),
   ],
 );
@@ -316,16 +307,21 @@ export const orderItem = pgTable(
     productId: uuid("product_id").references(() => product.id, { onDelete: "set null" }),
     slug: text("slug").notNull(),
     name: text("name").notNull(),
-    unitPricePaise: integer("unit_price_paise").notNull(),
-    extrasPaise: integer("extras_paise").default(0).notNull(),
+    unitPricePaise: bigint("unit_price_paise", { mode: "number" }).notNull(),
+    extrasPaise: bigint("extras_paise", { mode: "number" }).default(0).notNull(),
     qty: integer("qty").notNull(),
     options: jsonb("options").$type<LineOptions>().default({}).notNull(),
     measurements: jsonb("measurements").$type<MeasurementSnapshot>(),
   },
-  (t) => [index("order_item_order_idx").on(t.orderId), check("order_item_qty_chk", sql`${t.qty} >= 1`)],
+  (t) => [
+    index("order_item_order_idx").on(t.orderId),
+    index("order_item_product_idx").on(t.productId),
+    check("order_item_qty_chk", sql`${t.qty} >= 1`),
+    check("order_item_unit_price_chk", sql`${t.unitPricePaise} >= 0`),
+    check("order_item_extras_chk", sql`${t.extrasPaise} >= 0`),
+  ],
 );
 
-/** Every change to an order, by whom and when — the order's own history. */
 export const orderEvent = pgTable(
   "order_event",
   {
@@ -346,13 +342,6 @@ export const orderEvent = pgTable(
 export const messageChannelEnum = pgEnum("message_channel", ["sms", "email"]);
 export const messageStateEnum = pgEnum("message_state", ["pending", "sending", "sent", "failed"]);
 
-/**
- * Every SMS and email the shop sends a customer about her order ("placed", "on its way",
- * "out for delivery", "delivered" …). Each is written in the same transaction as the change
- * it reports — so a message is never lost and never sent for a change that did not happen —
- * and sent straight after (backend/services/notifications.ts). One that fails is tried again,
- * up to five times; staff see each one's fate on the order in the back office.
- */
 export const orderMessage = pgTable(
   "order_message",
   {
@@ -360,13 +349,11 @@ export const orderMessage = pgTable(
     orderId: uuid("order_id")
       .notNull()
       .references(() => order.id, { onDelete: "cascade" }),
-    /** the order status it reports */
     event: orderStatusEnum("event").notNull(),
     channel: messageChannelEnum("channel").notNull(),
     to: text("to").notNull(),
     subject: text("subject"),
     body: text("body").notNull(),
-    /** for providers that send pre-approved templates (MSG91 in India): the values to fill in */
     vars: jsonb("vars").$type<Record<string, string>>().default({}).notNull(),
     state: messageStateEnum("state").default("pending").notNull(),
     attempts: integer("attempts").default(0).notNull(),
@@ -376,13 +363,54 @@ export const orderMessage = pgTable(
     createdAt: createdAt(),
   },
   (t) => [
-    // one message per order, event and channel: a retried change never texts her twice
     uniqueIndex("order_message_once_idx").on(t.orderId, t.event, t.channel),
     index("order_message_due_idx").on(t.state, t.createdAt),
+    index("order_message_retry_idx").on(t.state, t.lockedAt, t.attempts),
   ],
 );
 
-/** What staff changed in the back office (prices, stock, roles) — kept for accountability. */
+/* ───────────────────────── webhooks & coupons ───────────────────────── */
+
+export const webhookEvent = pgTable(
+  "webhook_event",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    provider: text("provider").notNull(),
+    eventId: text("event_id").notNull(),
+    eventType: text("event_type").notNull(),
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    processedAt: timestamp("processed_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex("webhook_provider_event_idx").on(t.provider, t.eventId)],
+);
+
+export const couponKindEnum = pgEnum("coupon_kind", ["percent", "flat"]);
+
+export const coupon = pgTable(
+  "coupon",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    code: text("code").notNull().unique(),
+    kind: couponKindEnum("kind").notNull(),
+    value: integer("value").notNull(),
+    minOrderPaise: bigint("min_order_paise", { mode: "number" }).default(0).notNull(),
+    maxDiscountPaise: bigint("max_discount_paise", { mode: "number" }),
+    maxUses: integer("max_uses"),
+    usedCount: integer("used_count").default(0).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    active: boolean("active").default(true).notNull(),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    check("coupon_value_chk", sql`${t.value} > 0`),
+    check("coupon_min_order_chk", sql`${t.minOrderPaise} >= 0`),
+    check("coupon_used_chk", sql`${t.usedCount} >= 0`),
+  ],
+);
+
+/* ───────────────────────── audit & newsletter ───────────────────────── */
+
 export const auditLog = pgTable(
   "audit_log",
   {
@@ -394,12 +422,13 @@ export const auditLog = pgTable(
     data: jsonb("data"),
     createdAt: createdAt(),
   },
-  (t) => [index("audit_log_entity_idx").on(t.entity, t.entityId), index("audit_log_created_idx").on(t.createdAt)],
+  (t) => [
+    index("audit_log_entity_idx").on(t.entity, t.entityId),
+    index("audit_log_created_idx").on(t.createdAt),
+  ],
 );
 
-/* ───────────────────────── letters from the palace ───────────────────────── */
-
-/** The newsletter list (the form in the footer). Unsubscribing keeps the row, marked, so it is never re-added by mistake. */
+/** The newsletter list (the footer form). Unsubscribing keeps `unsubscribedAt` set; re-subscribing clears it. */
 export const newsletterSubscriber = pgTable("newsletter_subscriber", {
   id: uuid("id").defaultRandom().primaryKey(),
   email: text("email").notNull().unique(),

@@ -16,6 +16,8 @@ build/
 coverage/
 *.tsbuildinfo
 next-env.d.ts
+web/test-results/
+web/playwright-report/
 
 # raw generated media before processing (large; the processed copies are in web/public/media)
 web/media-raw/

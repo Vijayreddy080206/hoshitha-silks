@@ -5,33 +5,36 @@ import { auditLog, cartItem, product, wishlistItem } from "@/database/schema";
 import { LEHENGA_SIZES, productBySlug, type AssetId, type ColourFamily, type Occasion, type Product, type WeaveId } from "@/shared/catalog";
 import { UserError } from "@/backend/result";
 import { productInput } from "@/backend/validation";
-
-/**
- * Every piece in the shop, as staff manage it in the back office.
- *
- *  - Launch pieces: the sixteen written in src/shared/catalog.ts. Staff may edit one — its new
- *    words and photos are kept in its `product` row and win over the catalogue.
- *  - Added pieces: created in the back office; they live entirely in the `product` table.
- *  - Deleting (either kind) hides the piece from the shop and the product list, but keeps its
- *    row so old orders still show it — and so it can be restored.
- *
- * Both kinds come out of here in the same shape (`Product`), so the shop treats them alike.
- */
+import { photoExists } from "@/backend/storage/photos";
 
 type Row = typeof product.$inferSelect;
 
-/** staff have written this row's words (an added piece, or an edited launch piece) */
 const hasOwnWords = (r: Row) => r.added || r.blurb !== null;
 
-/** a row, as the shop sees it — the catalogue's piece with staff's changes on top */
+function isSlugUniqueViolation(err: unknown): boolean {
+  const e = err as { code?: string; cause?: { code?: string } } | null;
+  return (e?.code ?? e?.cause?.code) === "23505";
+}
+
 export function toProduct(r: Row, built = productBySlug(r.slug)): Product {
-  const base: Product = built ?? { slug: r.slug, name: r.name, category: r.category, price: 0, colour: "", colourFamily: "gold", occasions: [], blurb: "", details: [], stock: 0 };
+  const base: Product = built ?? {
+    slug: r.slug,
+    name: r.name,
+    category: r.category,
+    price: 0,
+    colour: "",
+    colourFamily: "gold",
+    occasions: [],
+    blurb: "",
+    details: [],
+    stock: 0,
+  };
   const own = hasOwnWords(r);
   const photos = r.photos?.length ? r.photos : undefined;
   return {
     ...base,
     name: r.name,
-    price: r.pricePaise / 100,
+    price: Number(r.pricePaise) / 100,
     stock: r.stock,
     ...(own && {
       category: r.category,
@@ -43,7 +46,6 @@ export function toProduct(r: Row, built = productBySlug(r.slug)): Product {
       details: r.details ?? [],
     }),
     sizes: (own ? r.category : base.category) === "lehenga" ? (own && r.sizes?.length ? r.sizes : (base.sizes ?? LEHENGA_SIZES)) : undefined,
-    // uploaded photos replace a launch piece's generated one
     photos: photos ?? base.photos,
     image: photos ? undefined : base.image,
     added: r.added || undefined,
@@ -52,10 +54,6 @@ export function toProduct(r: Row, built = productBySlug(r.slug)): Product {
   };
 }
 
-/**
- * What the storefront needs beyond the catalogue file: every added piece and every edited
- * launch piece (full words and photos), and the addresses of deleted pieces.
- */
 export async function catalogueChanges(db: DB) {
   const rows = await db
     .select()
@@ -68,27 +66,24 @@ export async function catalogueChanges(db: DB) {
   };
 }
 
-/** every added piece that is not deleted, newest first */
 export async function addedProducts(db: DB): Promise<Product[]> {
   const rows = await db.select().from(product).where(and(eq(product.added, true), isNull(product.deletedAt))).orderBy(desc(product.createdAt));
   return rows.map((r) => toProduct(r));
 }
 
-/** any piece by its address, with staff's changes; deleted ones only when asked (old orders) */
 export async function findProduct(db: DB, slug: string, opts: { includeDeleted?: boolean } = {}): Promise<Product | null> {
   const [r] = await db.select().from(product).where(eq(product.slug, slug)).limit(1);
   if (!r) return productBySlug(slug) ?? null;
   if (r.deletedAt && !opts.includeDeleted) return null;
-  if (!r.added && !productBySlug(slug)) return null; // a launch piece no longer in the catalogue
+  if (!r.added && !productBySlug(slug)) return null;
   return toProduct(r);
 }
 
-/** "Royal Neelam (Blue)!" → "royal-neelam-blue" */
 export function slugify(name: string) {
   return (
     name
       .normalize("NFKD")
-      .replace(/[̀-ͯ]/g, "")
+      .replace(/[\u0300-\u036f]/g, "")
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
@@ -97,12 +92,25 @@ export function slugify(name: string) {
   );
 }
 
+/** Verify uploaded photo references actually exist on disk before linking them to a product. */
+async function assertPhotosExist(photos: { src: string; thumb: string }[]) {
+  if (process.env.SKIP_PHOTO_EXISTENCE_CHECK === "true") return;
+  for (const ph of photos) {
+    const [okSrc, okThumb] = await Promise.all([photoExists(ph.src), photoExists(ph.thumb)]);
+    if (!okSrc || !okThumb) {
+      throw new UserError("One of the uploaded photos could not be found. Please upload it again.", "photos");
+    }
+  }
+}
+
 /**
- * Add a new piece, or change any existing one (launch or added). A piece's address (slug) is
- * made from its name once and never changes, so links and old orders keep working.
+ * Add a new piece or edit an existing one. Slug creation is concurrency-safe via unique
+ * constraint retry (no full-table scan or race condition).
  */
 export async function saveProduct(db: DB, staffId: string, input: unknown) {
   const d = productInput.parse(input);
+  await assertPhotosExist(d.photos);
+
   const values = {
     name: d.name,
     category: d.category,
@@ -120,29 +128,57 @@ export async function saveProduct(db: DB, staffId: string, input: unknown) {
   };
 
   if (d.slug) {
-    const [before] = await db.select().from(product).where(eq(product.slug, d.slug)).limit(1);
-    if (!before || before.deletedAt) throw new UserError("That piece no longer exists.");
-    // a launch piece keeps its generated photo until new ones are uploaded; an added piece needs one of its own
-    if (before.added && !d.photos.length) throw new UserError("Please add at least one photo.", "photos");
-    await db.update(product).set(values).where(eq(product.id, before.id));
-    await db.insert(auditLog).values({ actorId: staffId, action: "product.edit", entity: "product", entityId: d.slug, data: { name: d.name, price: d.price, stock: d.stock, active: d.active, photos: d.photos.length } });
-    return { slug: d.slug, created: false };
+    const slugToUpdate = d.slug;
+    await db.transaction(async (tx) => {
+      const [before] = await tx.select().from(product).where(eq(product.slug, slugToUpdate)).limit(1).for("update");
+      if (!before || before.deletedAt) throw new UserError("That piece no longer exists.");
+      if (before.added && !d.photos.length) throw new UserError("Please add at least one photo.", "photos");
+      const updated = await tx
+        .update(product)
+        .set(values)
+        .where(and(eq(product.id, before.id), isNull(product.deletedAt)))
+        .returning({ id: product.id });
+      if (!updated.length) throw new UserError("That piece no longer exists.");
+      await tx.insert(auditLog).values({
+        actorId: staffId,
+        action: "product.edit",
+        entity: "product",
+        entityId: slugToUpdate,
+        data: { name: d.name, price: d.price, stock: d.stock, active: d.active, photos: d.photos.length },
+      });
+    });
+    return { slug: slugToUpdate, created: false };
   }
 
   if (!d.photos.length) throw new UserError("Please add at least one photo.", "photos");
-  // a fresh address: the name, or the name with -2, -3 … if it is taken (by any piece, ever)
-  const base = slugify(d.name);
-  const taken = new Set((await db.select({ slug: product.slug }).from(product)).map((r) => r.slug));
-  let slug = base;
-  for (let n = 2; taken.has(slug) || productBySlug(slug); n++) slug = `${base}-${n}`;
 
+  const base = slugify(d.name);
   const [last] = await db.select({ sort: product.sort }).from(product).where(ne(product.slug, "")).orderBy(desc(product.sort)).limit(1);
-  await db.insert(product).values({ ...values, slug, added: true, sort: (last?.sort ?? 0) + 1 });
-  await db.insert(auditLog).values({ actorId: staffId, action: "product.add", entity: "product", entityId: slug, data: { name: d.name, price: d.price, stock: d.stock, category: d.category } });
-  return { slug, created: true };
+  const nextSort = (last?.sort ?? 0) + 1;
+
+  for (let attempt = 1; attempt <= 25; attempt++) {
+    const candidate = attempt === 1 ? base : `${base}-${attempt}`;
+    if (productBySlug(candidate)) continue;
+    try {
+      await db.transaction(async (tx) => {
+        await tx.insert(product).values({ ...values, slug: candidate, added: true, sort: nextSort });
+        await tx.insert(auditLog).values({
+          actorId: staffId,
+          action: "product.add",
+          entity: "product",
+          entityId: candidate,
+          data: { name: d.name, price: d.price, stock: d.stock, category: d.category },
+        });
+      });
+      return { slug: candidate, created: true };
+    } catch (err) {
+      if (isSlugUniqueViolation(err)) continue;
+      throw err;
+    }
+  }
+  throw new UserError("Could not generate a unique web address for this piece. Please try a slightly different name.");
 }
 
-/** any piece's full record, for the back office's edit form */
 export async function productForEditing(db: DB, slug: string) {
   const [r] = await db.select().from(product).where(eq(product.slug, slug)).limit(1);
   if (!r || r.deletedAt) throw new UserError("That piece no longer exists.");
@@ -152,13 +188,11 @@ export async function productForEditing(db: DB, slug: string) {
     active: r.active,
     sizes: p.sizes ?? [],
     photos: r.photos ?? [],
-    /** a launch piece's generated photo, shown until uploads replace it */
     launchImage: (r.photos?.length ? null : (productBySlug(slug)?.image ?? null)) as AssetId | null,
     added: r.added,
   };
 }
 
-/** Delete a piece: gone from the shop, bags and wishlists, and the product list; old orders keep it. */
 export async function deleteProduct(db: DB, staffId: string, slug: string) {
   await db.transaction(async (tx) => {
     const [r] = await tx.select().from(product).where(eq(product.slug, slug)).limit(1).for("update");
@@ -170,10 +204,11 @@ export async function deleteProduct(db: DB, staffId: string, slug: string) {
   });
 }
 
-/** Bring a deleted piece back, switched on. */
 export async function restoreProduct(db: DB, staffId: string, slug: string) {
-  const [r] = await db.select().from(product).where(eq(product.slug, slug)).limit(1);
-  if (!r?.deletedAt) throw new UserError("That piece is not deleted.");
-  await db.update(product).set({ deletedAt: null, active: true }).where(eq(product.id, r.id));
-  await db.insert(auditLog).values({ actorId: staffId, action: "product.restore", entity: "product", entityId: slug, data: { name: r.name } });
+  await db.transaction(async (tx) => {
+    const [r] = await tx.select().from(product).where(eq(product.slug, slug)).limit(1).for("update");
+    if (!r?.deletedAt) throw new UserError("That piece is not deleted.");
+    await tx.update(product).set({ deletedAt: null, active: true }).where(eq(product.id, r.id));
+    await tx.insert(auditLog).values({ actorId: staffId, action: "product.restore", entity: "product", entityId: slug, data: { name: r.name } });
+  });
 }

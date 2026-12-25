@@ -36,6 +36,13 @@
       "when": 1796849740888,
       "tag": "0004_product_delete",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798113687326,
+      "tag": "0005_engineering_hardening",
+      "breakpoints": true
     }
   ]
 }
